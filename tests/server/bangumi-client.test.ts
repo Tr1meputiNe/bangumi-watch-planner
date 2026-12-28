@@ -741,6 +741,40 @@ describe('Bangumi client', () => {
     expect(fetch).toHaveBeenCalledExactlyOnceWith('https://api.bgm.tv/v0/subjects/789', expect.any(Object));
   });
 
+  it('accepts the null date from /v0/subjects/523664 and revalidates on each lookup', async () => {
+    const subject = {
+      id: 523664, type: 2, name: 'ゆるキャン△ SEASON４', name_cn: '摇曳露营△ 第四季', date: null, eps: 0,
+      images: { common: 'https://lain.bgm.tv/r/400/pic/cover/l/d8/f3/523664_NUNO0.jpg' }
+    };
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ data: [subject] }))
+      .mockResolvedValueOnce(Response.json(subject))
+      .mockResolvedValueOnce(Response.json({ ...subject, type: 1 }));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    const [hit] = await client.searchAnimeSubjects('摇曳露营');
+    expect(hit).toMatchObject({ id: 523664, nameCn: subject.name_cn, image: subject.images.common, airDate: '', eps: 0 });
+    await expect(client.getAnimeSubject!(523664)).resolves.toEqual(hit);
+    await expect(client.getAnimeSubject!(523664)).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('动画') });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('falls back on missing and nullable display fields without coercing identity fields', async () => {
+    const base = { id: 718694, type: 2, name: 'スピリットサークル' };
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ ...base, name_cn: null, eps: null, images: { common: null, medium: ' ', small: 'cover.jpg' } }))
+      .mockResolvedValueOnce(Response.json({ ...base, images: null }));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    await expect(client.getAnimeSubject!(base.id)).resolves.toMatchObject({ name: base.name, nameCn: '', airDate: '', eps: 0, image: 'cover.jpg' });
+    await expect(client.getAnimeSubject!(base.id)).resolves.toMatchObject({ name: base.name, image: null });
+    for (const [field, value] of [['id', '718694'], ['type', '2'], ['name', null], ['date', {}], ['images.common', ['bad']]]) {
+      const patch = field === 'images.common' ? { images: { common: value } } : { [String(field)]: value };
+      fetch.mockResolvedValueOnce(Response.json({ ...base, ...patch }));
+      const result = client.getAnimeSubject!(base.id);
+      await expect(result).rejects.toMatchObject({ statusCode: 502, expose: true, message: expect.stringContaining(String(field)) });
+      await expect(result).rejects.toThrow('#718694');
+    }
+  });
+
   it('rejects invalid subject IDs without a request', async () => {
     const fetch = vi.fn();
     const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
@@ -758,8 +792,8 @@ describe('Bangumi client', () => {
       .mockResolvedValueOnce(Response.json({ id: 789, type: 2, name: '作品', name_cn: {} }));
     const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
     await expect(client.getAnimeSubject!(789)).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('动画') });
-    for (let i = 0; i < 3; i++) {
-      await expect(client.getAnimeSubject!(789)).rejects.toMatchObject({ statusCode: 502, expose: true, message: expect.stringContaining('数据') });
+    for (const detail of ['#790', 'name', 'name_cn']) {
+      await expect(client.getAnimeSubject!(789)).rejects.toMatchObject({ statusCode: 502, expose: true, message: expect.stringContaining(detail) });
     }
   });
 
@@ -774,6 +808,39 @@ describe('Bangumi client', () => {
       await expect(result).rejects.toMatchObject({ statusCode, expose: true, message: expect.stringContaining(keyword) });
       await expect(result).rejects.not.toThrow('secret');
     }
+  });
+
+  it.each([[401, '授权'], [403, '权限'], [429, '频繁'], [503, '503'], [200, 'JSON']] as const)(
+    'identifies lookup and search failures safely for upstream HTTP %i', async (status, reason) => {
+      const fetch = vi.fn(async () => new Response('secret', { status }));
+      const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test', maxRetries: 0 });
+      for (const request of [() => client.getAnimeSubject!(789), () => client.searchAnimeSubjects('secret')]) {
+        const result = request();
+        await expect(result).rejects.toMatchObject({ expose: true, message: expect.stringContaining(reason) });
+        await expect(result).rejects.not.toThrow('secret');
+      }
+    });
+
+  it('distinguishes token failures from a missing subject and rejects malformed search data', async () => {
+    const getAccessToken = vi.fn(async () => 'token')
+      .mockRejectedValueOnce(Object.assign(new Error('sensitive'), { statusCode: 401, expose: true }));
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ data: null, total: 0 }))
+      .mockResolvedValueOnce(Response.json({ data: null, total: 1 }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: 1, type: 2, name: {} }] }));
+    const client = createBangumiClient({ fetch, getAccessToken, userAgent: 'test' });
+    await expect(client.getAnimeSubject!(789)).rejects.toMatchObject({ statusCode: 401, message: expect.stringContaining('授权') });
+    await expect(client.searchAnimeSubjects('test')).resolves.toEqual([]);
+    await expect(client.searchAnimeSubjects('test')).rejects.toThrow('data');
+    await expect(client.searchAnimeSubjects('test')).rejects.toThrow('data.0.name');
+  });
+
+  it('keeps valid anime in a mixed search page without accepting invalid or non-anime hits', async () => {
+    const fetch = vi.fn(async () => Response.json({ data: [
+      { id: 1, type: 2, name: null }, { id: 2, type: 1, name: '漫画' }, { id: 3, type: 2, name: '动画', date: null }
+    ] }));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    expect((await client.searchAnimeSubjects('test')).map(result => result.id)).toEqual([3]);
   });
 
   it('searches only anime subjects', async () => {

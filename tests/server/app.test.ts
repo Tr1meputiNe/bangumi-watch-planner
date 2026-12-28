@@ -622,9 +622,13 @@ describe('HTTP API', () => {
     const url = '/api/upcoming-season/match';
     const headers = { 'x-bwp-token': 'test-token' };
     const payload = { seasonKey: '2026Q4', matchKey: 'b'.repeat(64), subjectId: 123, previousSubjectId: null };
-    expect((await app.inject(url + '?subjectId=123')).json()).toEqual(anime);
-    for (const id of ['', '0', '1.1', 'a', '-1', '1&subjectId=2']) {
-      expect((await app.inject(url + '?subjectId=' + id)).statusCode).toBe(400);
+    const preview = await app.inject(url + '?subjectId=123');
+    expect(preview.json()).toEqual(anime);
+    expect(preview.headers['cache-control']).toBe('no-store');
+    for (const id of ['', '0', '1.1', 'a', '-1', '1e2', '9007199254740992', '1&subjectId=2']) {
+      const response = await app.inject(url + '?subjectId=' + id);
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error).toContain('正整数');
     }
     expect(getAnimeSubject).toHaveBeenCalledExactlyOnceWith(123);
     expect((await app.inject({ method: 'PUT', url, payload })).statusCode).toBe(403);

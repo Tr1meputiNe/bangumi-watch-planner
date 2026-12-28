@@ -6,7 +6,6 @@ import type {
   BangumiCollectionPage,
   BangumiCollectionType,
   BangumiEpisodePage,
-  BangumiSubjectSearchPage,
   BangumiUser,
   CalendarDay
 } from './types.js';
@@ -27,14 +26,25 @@ type BangumiClientDeps = {
 
 const API_BASE = 'https://api.bgm.tv';
 const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+const optionalText = z.string().trim().nullish();
 const subjectDetails = z.object({
   id: z.number().int().positive(), type: z.number().int(), name: z.string().trim().min(1),
-  name_cn: z.string().optional(), date: z.string().optional(), eps: z.number().int().optional(),
-  images: z.object({ common: z.string().optional(), medium: z.string().optional(), small: z.string().optional() }).nullish()
+  // Undated anime can have an explicit null date, including on the detail endpoint.
+  name_cn: optionalText, date: optionalText, eps: z.number().int().nullish(),
+  images: z.object({
+    common: optionalText, medium: optionalText, small: optionalText, grid: optionalText, large: optionalText
+  }).nullish()
 });
+const searchPage = z.object({ data: z.array(z.unknown()).nullable(), total: z.number().optional() });
 
 function subjectError(message: string, statusCode: number) {
   return Object.assign(new Error(message), { statusCode, expose: true });
+}
+
+function invalidData(context: string, error: z.ZodError, index?: number) {
+  const prefix = index === undefined ? [] : ['data', index];
+  const field = [...prefix, ...error.issues[0].path].join('.') || '响应正文';
+  return subjectError(`${context} · ${field} 缺失或格式不正确。`, 502);
 }
 
 type RequestOptions = {
@@ -196,14 +206,48 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
     });
   }
 
+  async function readSubjects(context: string, path: string, init?: RequestInit) {
+    try {
+      return await request<unknown>(path, init);
+    } catch (error) {
+      const status = error instanceof Error && 'statusCode' in error ? error.statusCode : undefined;
+      if (status === 401) throw subjectError(`${context} · 请重新授权并连接 Bangumi。`, 401);
+      if (status === 403) throw subjectError(`${context} · 访问权限不足，请检查授权。`, 403);
+      if (status === 404) throw subjectError(`找不到 ${context}，请核对编号或访问权限。`, 404);
+      if (status === 429) throw subjectError(`${context} · 请求过于频繁，请稍后重试。`, 429);
+      if (error instanceof BangumiApiError) {
+        if (error.kind === 'network' || error.kind === 'timeout') {
+          const reason = getNetworkFailureMessage({ kind: error.kind, code: error.diagnosticCode });
+          throw subjectError(`${context} · ${reason}`, error.statusCode);
+        }
+        if (error.kind === 'invalid-response') throw subjectError(`${context} · 无法解析返回的 JSON，请稍后重试。`, 502);
+        if (error.kind === 'http') throw subjectError(`${context} · 请求失败（HTTP ${error.statusCode}），请稍后重试。`, 502);
+      }
+      // Token acquisition can fail before request() reaches the network.
+      throw subjectError(`${context} · 登录验证失败，请检查 Bangumi 连接后重试。`, 502);
+    }
+  }
+
   async function searchAnimeSubjects(keyword: string): Promise<AnimeSearchSubject[]> {
     const params = new URLSearchParams({ limit: '8', offset: '0' });
-    const page = await request<BangumiSubjectSearchPage>(`/v0/search/subjects?${params}`, {
+    const raw = await readSubjects('Bangumi 搜索', `/v0/search/subjects?${params}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ keyword, sort: 'match', filter: { type: [2] } })
     });
-    return page.data.map(mapSearchResult);
+    const page = searchPage.safeParse(raw);
+    if (!page.success) throw invalidData('Bangumi 搜索', page.error);
+    const { data, total } = page.data;
+    if (!data && total !== 0) throw subjectError('Bangumi 搜索数据异常（data 为空）。', 502);
+    const results: AnimeSearchSubject[] = [];
+    let invalid: Error | undefined;
+    for (const [index, value] of (data ?? []).entries()) {
+      const subject = subjectDetails.safeParse(value);
+      if (!subject.success) invalid ??= invalidData('Bangumi 搜索', subject.error, index);
+      else if (subject.data.type === 2) results.push(mapSearchResult(subject.data));
+    }
+    if (!results.length && invalid) throw invalid;
+    return results;
   }
 
   return {
@@ -250,22 +294,12 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
 
     async getAnimeSubject(subjectId) {
       if (!Number.isSafeInteger(subjectId) || subjectId <= 0) throw subjectError('请输入有效的 Bangumi 条目编号。', 400);
-      let raw: unknown;
-      try {
-        raw = await request(`/v0/subjects/${subjectId}`);
-      } catch (error) {
-        if (error instanceof BangumiApiError) {
-          if (error.statusCode === 404) throw subjectError('找不到这个 Bangumi 条目，请核对编号。', 404);
-          if (error.statusCode === 429) throw subjectError('Bangumi 请求过于频繁，请稍后重试。', 429);
-          if (error.kind === 'network' || error.kind === 'timeout') {
-            throw subjectError(getNetworkFailureMessage({ kind: error.kind, code: error.diagnosticCode }), error.statusCode);
-          }
-        }
-        throw subjectError('暂时无法读取 Bangumi 条目，请稍后重试。', 502);
-      }
+      const context = `Bangumi 条目 #${subjectId}`;
+      const raw = await readSubjects(context, `/v0/subjects/${subjectId}`);
       const subject = subjectDetails.safeParse(raw);
-      if (!subject.success || subject.data.id !== subjectId) throw subjectError('Bangumi 返回的条目数据异常，请稍后重试。', 502);
-      if (subject.data.type !== 2) throw subjectError('该条目不是动画，请选择动画条目。', 400);
+      if (!subject.success) throw invalidData(context, subject.error);
+      if (subject.data.id !== subjectId) throw subjectError(`${context} 与返回的编号 #${subject.data.id} 不一致，已停止匹配。`, 502);
+      if (subject.data.type !== 2) throw subjectError(`${context} 不是动画，请选择动画条目。`, 400);
       return mapSearchResult(subject.data);
     },
 
@@ -367,14 +401,15 @@ function normalizeBangumiUrl(url: string): string {
   return url.replace(/^http:\/\/bgm\.tv\//, 'https://bgm.tv/');
 }
 
-function mapSearchResult(subject: BangumiSubjectSearchPage['data'][number]): AnimeSearchSubject {
+function mapSearchResult(subject: z.infer<typeof subjectDetails>): AnimeSearchSubject {
+  const images = subject.images;
   return {
     id: subject.id,
     name: subject.name,
     nameCn: subject.name_cn ?? '',
     airDate: subject.date ?? '',
     eps: subject.eps ?? 0,
-    image: subject.images?.common ?? subject.images?.medium ?? subject.images?.small ?? null,
+    image: images?.common || images?.medium || images?.small || images?.large || images?.grid || null,
     url: `https://bgm.tv/subject/${subject.id}`
   };
 }

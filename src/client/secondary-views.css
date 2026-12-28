@@ -132,7 +132,7 @@ body:has(.season-match-dialog[open]) { overflow: hidden; }
 .season-match-dialog p[role=alert] { color: var(--color-error); }
 .match-search { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-copy); }
 .match-search > div { display: flex; align-items: center; justify-content: space-between; gap: var(--space-copy); }
-.match-search label { font-size: 13px; line-height: 1.5; color: var(--muted); }
+.match-method button { flex: none; padding-inline: 10px; font-size: 13px; }
 .match-search button.ghost { padding: 0 4px; min-height: 40px; border: none; font-size: 13px; color: var(--color-cyan); }
 .season-match-dialog input { flex: 1; min-width: 0; }
 .match-meta { display: flex; flex-wrap: wrap; column-gap: var(--space-controls); white-space: nowrap; }
@@ -164,6 +164,10 @@ body:has(.season-match-dialog[open]) { overflow: hidden; }
 .season-match-dialog footer p { overflow-wrap: anywhere; max-height: 15dvh; overflow-y: auto; }
 .season-match-dialog footer > div { justify-content: flex-end; }
 .season-match-dialog footer .ghost { margin-right: auto; }
+@media (max-height: 500px) {
+  .season-match-dialog { max-height: calc(100dvh - 16px); --space-block: var(--space-controls); }
+  .season-match-dialog > header, .season-match-dialog > footer { padding-block: var(--space-copy); }
+}
 @media (max-width: 500px) {
   .season-match-dialog form button { padding-inline: 10px; }
   .season-match-dialog footer button { flex: 1; }
@@ -171,8 +175,8 @@ body:has(.season-match-dialog[open]) { overflow: hidden; }
 }
 
 @media (max-width: 760px) {
-  .season-filters, .season-toolbar input, .season-picker { width: 100%; }
-  .season-picker button { flex: 1; padding: 6px 0; flex-direction: column; gap: var(--space-copy); }
+  .season-filters, .season-toolbar input, .season-toolbar .season-picker { width: 100%; }
+  .season-toolbar .season-picker button { flex: 1; padding: 6px 0; flex-direction: column; gap: var(--space-copy); }
   .upcoming-season-panel .wishlist-hero { row-gap: var(--space-copy); }
 }
 

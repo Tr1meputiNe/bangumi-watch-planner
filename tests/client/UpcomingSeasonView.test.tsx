@@ -204,7 +204,8 @@ describe('manual season matching', () => {
     eps: 12, url: 'https://bgm.tv/subject/333' };
   const stale = { ...anime, id: 444, nameCn: '旧结果' };
 
-  function setup(options: { expired?: boolean; matched?: boolean; search?: () => Promise<Response>; fail?: boolean } = {}) {
+  function setup(options: { expired?: boolean; matched?: boolean; search?: () => Promise<Response>;
+    lookup?: (id: number) => Promise<Response>; fail?: boolean } = {}) {
     const data = upcomingData();
     const preview = { ...data.items[0], id: null, matchKey, action: null, actionLabel: '在 Bangumi 搜索',
       url: 'https://bgm.tv/subject_search/abc?cat=2' };
@@ -218,7 +219,10 @@ describe('manual season matching', () => {
       }
       if (url.startsWith('/api/search/anime?q=')) return options.search ? options.search()
         : Response.json({ results: [anime, { ...anime, nameCn: '重复作品', id: 502 }] });
-      if (url.startsWith('/api/upcoming-season/match?subjectId=')) return Response.json({ ...anime, id: Number(url.split('=').at(-1)) });
+      if (url.startsWith('/api/upcoming-season/match?subjectId=')) {
+        const id = Number(url.split('=').at(-1));
+        return options.lookup ? options.lookup(id) : Response.json({ ...anime, id });
+      }
       if (url === '/api/upcoming-season/match' && init?.method === 'PUT') {
         const payload = JSON.parse(String(init.body));
         writes.push(payload);
@@ -282,6 +286,80 @@ describe('manual season matching', () => {
     expect(writes).toHaveLength(0);
   });
 
+  it('previews an exact Bangumi ID with a cover and only saves after confirmation', async () => {
+    const image = 'https://lain.bgm.tv/r/400/pic/cover/l/a6/a8/718694_o0TAd.jpg';
+    const { user, fetcher, writes, onSyncStarted } = setup({
+      lookup: async id => Response.json({ ...anime, id, name: 'スピリットサークル', nameCn: '魂环', image, airDate: '', eps: 0 })
+    });
+    await user.click(await screen.findByRole('button', { name: '手动匹配' }));
+    const dialog = within(screen.getByRole('dialog'));
+    await user.click(dialog.getByRole('button', { name: '输入番号' }));
+    const input = dialog.getByRole('searchbox', { name: 'Bangumi 番号' });
+    expect(input).toHaveAttribute('inputmode', 'numeric');
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue('');
+    fetcher.mockClear();
+    await user.type(input, '718694{Enter}');
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/upcoming-season/match?subjectId=718694']);
+    const card = await dialog.findByRole('button', { name: /魂环.*スピリットサークル.*#718694.*日期待定/ });
+    expect(card.querySelector('img')).toHaveAttribute('src', '/api/images/cover?url=' + encodeURIComponent(image));
+    expect(dialog.getByRole('link')).toHaveAttribute('href', 'https://bgm.tv/subject/718694');
+    expect(writes).toEqual([]);
+    await user.click(dialog.getByRole('button', { name: '确认匹配' }));
+    expect(writes).toEqual([{ seasonKey: '2026Q4', matchKey, subjectId: 718694, previousSubjectId: null }]);
+    expect(onSyncStarted).not.toHaveBeenCalled();
+  });
+
+  it('does not guess a title or allow an invalid, current or occupied ID', async () => {
+    const { user, fetcher, writes } = setup({ matched: true });
+    await user.click(await screen.findByRole('button', { name: /修改匹配/ }));
+    const dialog = within(screen.getByRole('dialog'));
+    await user.click(dialog.getByRole('button', { name: '输入番号' }));
+    const input = dialog.getByRole('searchbox');
+    const confirm = dialog.getByRole('button', { name: '确认匹配' });
+    fetcher.mockClear();
+    for (const invalid of ['0', '-123', '1.2', '2e3', '9007199254740992', 'abc', 'https://mikanani.me/Home/Bangumi/123']) {
+      await user.clear(input);
+      await user.type(input, invalid + '{Enter}');
+      expect(await dialog.findByRole('alert')).toHaveTextContent('正整数');
+      expect(confirm).toBeDisabled();
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+    for (const id of [333, 502]) {
+      await user.clear(input);
+      await user.type(input, id + '{Enter}');
+      expect(await dialog.findByRole('button', { name: /当前匹配|已匹配同季其他作品/ })).toBeDisabled();
+      expect(confirm).toBeDisabled();
+    }
+    await user.click(dialog.getByRole('button', { name: '按片名搜' }));
+    expect(await dialog.findByRole('button', { name: /重复作品/ })).toBeDisabled();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('discards late results, handles errors, and never confirms a different ID', async () => {
+    let finish!: (response: Response) => void;
+    const { user, writes } = setup({ lookup: async id => {
+      if (id === 1) return new Promise(resolve => { finish = resolve; });
+      if (id === 2) return Response.json({ error: '找不到条目 #2' }, { status: 404 });
+      return Response.json(anime);
+    } });
+    await user.click(await screen.findByRole('button', { name: '手动匹配' }));
+    const dialog = within(screen.getByRole('dialog'));
+    await user.click(dialog.getByRole('button', { name: '输入番号' }));
+    const input = dialog.getByRole('searchbox');
+    await user.type(input, '1{Enter}');
+    await user.clear(input);
+    await user.type(input, '2{Enter}');
+    await act(async () => finish(Response.json({ ...stale, id: 1 })));
+    expect(await dialog.findByRole('alert')).toHaveTextContent('找不到条目 #2');
+    expect(dialog.queryByText('旧结果')).toBeNull();
+    await user.clear(input);
+    await user.type(input, '3{Enter}');
+    expect(await dialog.findByRole('alert')).toHaveTextContent('编号不一致');
+    expect(dialog.getByRole('button', { name: '确认匹配' })).toBeDisabled();
+    expect(writes).toEqual([]);
+  });
+
   it('keeps stale season cards read-only until the feed refreshes', async () => {
     const { fetcher } = setup({ expired: true });
     expect(await screen.findByRole('button', { name: '手动匹配' })).toBeDisabled();
@@ -289,7 +367,7 @@ describe('manual season matching', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it('accepts titles containing a colon and shows the season once', async () => {
+  it('keeps punctuation and decimal title fragments searchable and shows the season once', async () => {
     const { user, fetcher } = setup();
     await user.click(await screen.findByRole('button', { name: '手动匹配' }));
     const dialog = within(screen.getByRole('dialog'));
@@ -302,6 +380,9 @@ describe('manual season matching', () => {
     await user.type(input, 'Re:Zero{Enter}');
     await dialog.findByRole('button', { name: /正确作品/ });
     expect(fetcher.mock.calls.at(-1)?.[0]).toBe('/api/search/anime?q=Re%3AZero');
+    await user.clear(input);
+    await user.type(input, '2.5{Enter}');
+    expect(fetcher.mock.calls.at(-1)?.[0]).toBe('/api/search/anime?q=2.5');
   });
 
   it('supports correction by numeric ID and explicit removal without a collection write', async () => {

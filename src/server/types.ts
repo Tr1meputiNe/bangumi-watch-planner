@@ -315,27 +315,6 @@ export type BangumiEpisodePage = {
   data: BangumiEpisodeCollection[];
 };
 
-export type BangumiSearchSubject = {
-  id: number;
-  type: number;
-  name: string;
-  name_cn?: string;
-  date?: string;
-  eps?: number;
-  images?: {
-    common?: string;
-    medium?: string;
-    small?: string;
-    grid?: string;
-    large?: string;
-  } | null;
-};
-
-export type BangumiSubjectSearchPage = {
-  total: number;
-  data: BangumiSearchSubject[];
-};
-
 export type AnimeSearchSubject = {
   id: number;
   name: string;

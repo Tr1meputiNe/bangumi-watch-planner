@@ -193,9 +193,8 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
   );
   app.get('/api/calendar', async () => dashboard.getCalendar());
   app.get<{ Querystring: { subjectId?: string } }>('/api/upcoming-season/match', async (request, reply) => {
-    const id = request.query.subjectId;
-    if (typeof id !== 'string') return reply.code(400).send({ error: '请输入一个 Bangumi 条目编号。' });
-    return dashboard.getAnimeSubject(parsePositiveInteger(id));
+    reply.header('cache-control', 'no-store');
+    return dashboard.getAnimeSubject(parsePositiveInteger(request.query.subjectId, 'Bangumi 番号须为正整数，例如 718694。'));
   });
   app.put('/api/upcoming-season/match', async (request, reply) => {
     const match = seasonMatchInput.safeParse(request.body);
@@ -384,12 +383,11 @@ function parseFeedUrl(value: unknown): string {
   return value;
 }
 
-function parsePositiveInteger(value: string): number {
-  const parsed = Number(value);
-  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(parsed)) {
-    throw Object.assign(new Error('Id must be a positive integer'), { statusCode: 400 });
+function parsePositiveInteger(value: unknown, message = 'Id must be a positive integer'): number {
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw Object.assign(new Error(message), { statusCode: 400 });
   }
-  return parsed;
+  return Number(value);
 }
 
 function parseWishlistYear(value: string | undefined): number | null | 'unknown' {

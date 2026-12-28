@@ -607,6 +607,20 @@ describe('dashboard service', () => {
       expect(await repo.getSubject(601)).toMatchObject({ collectionType: 3 });
     });
 
+    it('keeps the previous binding if a confirmed replacement fails fresh validation after preview', async () => {
+      const { service, repo, input, getAnimeSubject } = fixture();
+      const match = await input('第一部', 601);
+      await service.saveSeasonMatch(match);
+      const preview = await service.getAnimeSubject(523664);
+      getAnimeSubject.mockRejectedValueOnce(Object.assign(new Error('Bangumi 条目 #523664 · 请求过于频繁'), { statusCode: 429 }));
+      await expect(service.saveSeasonMatch({ ...match, subjectId: preview.id, previousSubjectId: 601 }))
+        .rejects.toMatchObject({ statusCode: 429, message: expect.stringContaining('#523664') });
+      expect(getAnimeSubject).toHaveBeenCalledTimes(3);
+      expect((await service.getUpcomingSeason()).items.find(row => row.matchKey === match.matchKey)?.id).toBe(601);
+      expect(await repo.countPendingOperations()).toBe(0);
+      expect(await repo.getSetting('auto_watch_queue')).toBeNull();
+    });
+
     it('keeps manual selections when the index catches up and restores automatic matching when cleared', async () => {
       const { service, input, catalog } = fixture();
       const first = await input('第一部', 601);
