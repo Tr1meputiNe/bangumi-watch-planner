@@ -1,5 +1,5 @@
 import { buildReminderCandidates, buildReminderSchedule } from './reminders.js';
-import { isValidDate, shiftAirDate, todayInShanghai, weekdayFromDate } from '../shared/date.js';
+import { isValidDate, nearestWeekdayShift, shiftAirDate, todayInShanghai, weekdayFromDate, weekdayOnOrAfter } from '../shared/date.js';
 import { episodeProgress } from '../shared/format.js';
 import { firstDateOfSeason, nextSeasonKey, previousSeasonKey, seasonKeyForDate } from './season-window.js';
 import { bestPremiere, premiereCheckAt, premiereDate, premiereTime } from './premiere.js';
@@ -708,7 +708,7 @@ export function createDashboardService({
         client.getCalendar(),
         repository.listBroadcastOverrides()
       ]);
-      return applyCalendarOverrides(days, overrides);
+      return applyCalendarOverrides(days, overrides, todayInShanghai(clock()));
     },
 
     getAnimeSubject: seasonMatches.lookup,
@@ -1243,7 +1243,7 @@ function upcomingAction(collectionType: SubjectRow['collectionType'] | null, aut
   return { action: null, label: '已抛弃' };
 }
 
-export function applyCalendarOverrides(days: CalendarDay[], overrides: BroadcastOverride[]): CalendarDay[] {
+export function applyCalendarOverrides(days: CalendarDay[], overrides: BroadcastOverride[], today = todayInShanghai()): CalendarDay[] {
   if (overrides.length === 0) return days;
   const bySubject = new Map(overrides.map((override) => [override.subjectId, override]));
   const result = days.map((day) => ({ ...day, items: [] as CalendarDay['items'] }));
@@ -1256,16 +1256,27 @@ export function applyCalendarOverrides(days: CalendarDay[], overrides: Broadcast
         (byWeekday.get(day.weekday.id) ?? result[0]).items.push(item);
         continue;
       }
+      let airDate: string;
+      if ('airWeekday' in override) {
+        // Start with today, not the next source occurrence which may already be a week ahead.
+        const first = item.firstAirDate ?? item.airDate;
+        const from = weekdayFromDate(first);
+        const start = from ? shiftAirDate(first, nearestWeekdayShift(from, override.airWeekday)) : '';
+        airDate = weekdayOnOrAfter(start > today ? start : today, override.airWeekday);
+      } else {
+        airDate = item.airDate ? shiftAirDate(item.airDate, override.dateShiftDays) : override.airDate;
+      }
+      const weekday = weekdayFromDate(airDate) ?? day.weekday.id;
       const corrected = {
         ...item,
-        airDate: item.airDate ? shiftAirDate(item.airDate, override.dateShiftDays) : override.airDate,
+        airDate,
+        airWeekday: weekday,
         airTime: override.airTime,
         baseScheduleSource: item.scheduleSource ?? 'Bangumi',
         scheduleSource: '本地修正' as const,
         isLocalOverride: true,
-        localDateShiftDays: override.dateShiftDays
+        localDateShiftDays: 'dateShiftDays' in override ? override.dateShiftDays : undefined
       };
-      const weekday = weekdayFromDate(corrected.airDate) ?? day.weekday.id;
       (byWeekday.get(weekday) ?? result[0]).items.push(corrected);
     }
   }

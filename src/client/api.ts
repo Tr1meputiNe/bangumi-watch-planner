@@ -150,7 +150,7 @@ export function getUpcomingSeason(offset: SeasonOffset = 1): Promise<UpcomingSea
 
 export function saveBroadcastOverride(
   subjectId: number,
-  input: { airDate: string; airTime: string; dateShiftDays: number }
+  input: { airWeekday: number; airTime: string }
 ): Promise<void> {
   return api<void>(`/api/broadcast-overrides/${subjectId}`, {
     method: 'PUT',

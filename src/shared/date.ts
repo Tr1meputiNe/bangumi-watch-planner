@@ -12,6 +12,17 @@ export function weekdayFromDate(dateString: string): number | null {
   return date ? date.getUTCDay() || 7 : null;
 }
 
+export function weekdayOnOrAfter(date: string, weekday: number): string {
+  const from = weekdayFromDate(date);
+  return from === null ? date : shiftAirDate(date, (weekday - from + 7) % 7);
+}
+
+// Choose the closest occurrence across the week boundary, e.g. Sunday → Monday is +1.
+export function nearestWeekdayShift(from: number, to: number): number {
+  const forward = (to - from + 7) % 7;
+  return forward > 3 ? forward - 7 : forward;
+}
+
 function parseAirDate(value: string): Date | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const date = new Date(`${value}T00:00:00Z`);

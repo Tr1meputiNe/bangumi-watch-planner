@@ -515,6 +515,34 @@ describe('repository', () => {
     await expect(repository.listBroadcastOverrides()).resolves.toEqual([]);
   });
 
+  it('keeps legacy date corrections until replaced and round-trips weekday corrections after restart', async () => {
+    const path = join(tempDir, 'old-schedules.sqlite');
+    const db = new Database(path);
+    db.exec(`
+      create table broadcast_overrides (
+        subject_id integer primary key, air_date text not null, air_time text not null,
+        date_shift_days integer not null default 0, updated_at text not null
+      );
+      insert into broadcast_overrides values (501, '2026-07-19', '01:30', -7, '2026-07-01');
+    `);
+    db.close();
+
+    const legacy = { subjectId: 501, airDate: '2026-07-19', airTime: '01:30', dateShiftDays: -7 };
+    const weekly = { subjectId: 501, airWeekday: 1, airTime: '00:30' };
+    const migrated = createRepository(path);
+    try {
+      expect(await migrated.listBroadcastOverrides()).toEqual([{ ...legacy, updatedAt: '2026-07-01' }]);
+      await migrated.saveBroadcastOverride(weekly);
+    } finally { migrated.close(); }
+
+    const reopened = createRepository(path);
+    try {
+      expect(await reopened.listBroadcastOverrides()).toEqual([{ ...weekly, updatedAt: expect.any(String) }]);
+      await reopened.saveBroadcastOverride(legacy);
+      expect(await reopened.listBroadcastOverrides()).toEqual([{ ...legacy, updatedAt: expect.any(String) }]);
+    } finally { reopened.close(); }
+  });
+
   it('persists collection fingerprints used by incremental synchronization', async () => {
     await repository.upsertCollectionSnapshot({
       subjectId: 501,

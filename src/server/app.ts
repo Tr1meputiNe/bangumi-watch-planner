@@ -1,4 +1,5 @@
 import fastify from 'fastify';
+import { z } from 'zod';
 import { isValidAirTime, isValidDate } from '../shared/date.js';
 import type { MediaService } from './media.js';
 import type { MikanResult } from './mikan.js';
@@ -28,6 +29,11 @@ type AppDeps = {
 };
 
 const API_TOKEN_COOKIE = 'bwp_token';
+const airTime = z.string().trim().refine(isValidAirTime);
+const broadcastOverride = z.union([
+  z.strictObject({ airWeekday: z.number().int().min(1).max(7), airTime }),
+  z.strictObject({ airDate: z.string().trim().refine(isValidDate), airTime, dateShiftDays: z.number().int().min(-366).max(366) })
+]);
 
 export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUserLoaded, logger = false, apiToken = null, coverImages = createCoverImageLoader(), rss }: AppDeps) {
   const app = fastify({ logger: logger ? {
@@ -211,13 +217,12 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
     if (offset === '2') return dashboard.getUpcomingSeason(2);
     return reply.code(400).send({ error: '季度超出可浏览范围' });
   });
-  app.put<{
-    Params: { subjectId: string };
-    Body: { airDate?: string; airTime?: string; dateShiftDays?: number };
-  }>('/api/broadcast-overrides/:subjectId', async (request, reply) => {
+  app.put<{ Params: { subjectId: string } }>('/api/broadcast-overrides/:subjectId', async (request, reply) => {
+    const correction = broadcastOverride.safeParse(request.body);
+    if (!correction.success) return reply.code(400).send({ error: '请核对播出星期和北京时间。' });
     await dashboard.saveBroadcastOverride({
       subjectId: parsePositiveInteger(request.params.subjectId),
-      ...parseBroadcastOverride(request.body)
+      ...correction.data
     });
     return reply.code(204).send();
   });
@@ -398,22 +403,6 @@ function parseWishlistYear(value: string | undefined): number | null | 'unknown'
     throw Object.assign(new Error('Year must be all, unknown, or a four-digit year'), { statusCode: 400 });
   }
   return Number(value);
-}
-
-function parseBroadcastOverride(body: { airDate?: string; airTime?: string; dateShiftDays?: number } | undefined) {
-  const airDate = typeof body?.airDate === 'string' ? body.airDate.trim() : '';
-  const airTime = typeof body?.airTime === 'string' ? body.airTime.trim() : '';
-  const dateShiftDays = body?.dateShiftDays;
-  if (!isValidDate(airDate)) {
-    throw Object.assign(new Error('airDate must be a valid YYYY-MM-DD date'), { statusCode: 400 });
-  }
-  if (!isValidAirTime(airTime)) {
-    throw Object.assign(new Error('airTime must be a valid HH:mm time'), { statusCode: 400 });
-  }
-  if (typeof dateShiftDays !== 'number' || !Number.isInteger(dateShiftDays) || Math.abs(dateShiftDays) > 366) {
-    throw Object.assign(new Error('dateShiftDays must be an integer between -366 and 366'), { statusCode: 400 });
-  }
-  return { airDate, airTime, dateShiftDays };
 }
 
 function serializeLocalApiTokenCookie(token: string): string {

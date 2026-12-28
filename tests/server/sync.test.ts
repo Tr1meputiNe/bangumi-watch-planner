@@ -372,6 +372,31 @@ describe('syncAnimeCollections', () => {
     expect(result).toEqual({ subjectsSynced: 4, episodesSynced: 0 });
   });
 
+  it.each([
+    [1, 0, ['2026-07-05', '2026-07-19', '2026-07-28', ''], ['2026-07-06', '2026-07-20', '2026-07-29', '']],
+    [7, 0, ['2026-07-06', '2026-07-13'], ['2026-07-05', '2026-07-12']],
+    [1, 1, ['2026-07-05', '2026-07-12'], ['2026-07-06', '2026-07-13']],
+    [1, 0, ['2026-07-06', '2026-07-13'], ['2026-07-06', '2026-07-13']],
+    [1, 0, ['2026-07-02', '2026-07-12', '2026-07-19'], ['2026-07-03', '2026-07-13', '2026-07-20']]
+  ] as const)('aligns regular episodes to weekday %i after source shift %i, retaining gaps (%j)', async (airWeekday, dayOffset, dates, expected) => {
+    const saved: EpisodeRow[] = [];
+    const schedules = dayOffset ? new Map([[1, { airDate: '2026-07-06', airTime: '00:00', dayOffset }]]) : new Map();
+    const client = bangumiClient({
+      getBroadcastCatalog: async () => broadcastCatalog(schedules),
+      getAnimeCollections: async (_, type) => ({ total: type === 3 ? 1 : 0, data: type === 3 ? [collection(1, 3)] : [] }),
+      getSubjectEpisodes: async () => ({ total: dates.length, data: dates.map((date, i) => episodeCollection(11 + i, 1, i + 1, date)) })
+    });
+    await syncAnimeCollections({
+      username: 'sai', today: '2026-07-19', client,
+      repository: syncRepository({
+        listBroadcastOverrides: async () => [{ subjectId: 1, airWeekday, airTime: '00:30', updatedAt: '2026-07-01' }],
+        replaceSubjectEpisodes: async (_, episodes) => { saved.push(...episodes); }
+      })
+    });
+    expect(saved.map(ep => ep.airdate)).toEqual(expected);
+    expect(saved.every(ep => ep.airTime === '00:30')).toBe(true);
+  });
+
   it('keeps late-night and one-week broadcast date corrections', async () => {
     const savedEpisodes: EpisodeRow[] = [];
     const schedules = new Map([

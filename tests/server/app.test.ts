@@ -186,6 +186,27 @@ describe('HTTP API', () => {
     await app.close();
   });
 
+  it('accepts a weekday and Shanghai time alone and rejects mixed or invalid corrections', async () => {
+    const saveBroadcastOverride = vi.fn();
+    const app = testApp({ saveBroadcastOverride });
+    const put = (payload: Record<string, unknown>) => app.inject({
+      method: 'PUT', url: '/api/broadcast-overrides/456',
+      headers: { 'x-bwp-token': 'test-token' }, payload
+    });
+    for (const invalid of [
+      ...[0, 8, 1.5, '1', null, true].map(airWeekday => ({ airWeekday })),
+      { airTime: '24:00' }, { airTime: '' }, { airDate: '2026-07-19' }, { dateShiftDays: 0 }
+    ]) {
+      expect((await put({ airWeekday: 1, airTime: '00:30', ...invalid })).statusCode).toBe(400);
+    }
+    expect(saveBroadcastOverride).not.toHaveBeenCalled();
+    for (const airWeekday of [1, 7]) {
+      expect((await put({ airWeekday, airTime: '00:30' })).statusCode).toBe(204);
+      expect(saveBroadcastOverride).toHaveBeenLastCalledWith({ subjectId: 456, airWeekday, airTime: '00:30' });
+    }
+    await app.close();
+  });
+
   it('marks one episode watched through the dashboard service', async () => {
     const markEpisodeWatched = vi.fn(async () => undefined);
     const app = testApp({ markEpisodeWatched });

@@ -1522,7 +1522,7 @@ describe('App', () => {
       expect(fetchMock).toHaveBeenCalledWith('/api/broadcast-overrides/456', {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ airDate: '2026-07-09', airTime: '22:30', dateShiftDays: 0 })
+        body: JSON.stringify({ airWeekday: 4, airTime: '22:30' })
       });
     });
     expect(await screen.findByText('本地修正 · 原 Yuc Wiki')).toBeInTheDocument();

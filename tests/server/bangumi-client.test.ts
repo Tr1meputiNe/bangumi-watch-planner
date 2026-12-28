@@ -510,6 +510,7 @@ describe('Bangumi client', () => {
             nameCn: '测试放送',
             url: 'https://bgm.tv/subject/456',
             airDate: '2026-07-09',
+            firstAirDate: '2026-07-09',
             airTime: '22:30',
             airWeekday: 4,
             image: 'cover.jpg',

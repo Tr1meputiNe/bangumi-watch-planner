@@ -18,7 +18,7 @@ import { BangumiApiError } from './bangumi-client.js';
 import { getSafeSyncErrorMessage } from './sync-errors.js';
 import { RESET_BROADCAST_FINGERPRINT, watchedEpisodeCount } from './db.js';
 import { isValidDateString } from './reminders.js';
-import { shiftAirDate, todayInShanghai } from '../shared/date.js';
+import { nearestWeekdayShift, shiftAirDate, todayInShanghai, weekdayFromDate } from '../shared/date.js';
 import { earliestPremiereDate, firstDateOfSeason, nextSeasonKey, previousSeasonKey, seasonKeyForDate } from './season-window.js';
 import { BROADCAST_CATALOG_SETTING, readBroadcastCatalogSnapshot, serializeBroadcastCatalog } from './broadcast-catalog-cache.js';
 import { bangumiPremiere, premiereDate } from './premiere.js';
@@ -26,6 +26,7 @@ import { readConfirmedPremieres } from './season-matches.js';
 
 type SyncedSubject = Pick<SubjectRow, 'id' | 'name' | 'nameCn' | 'eps' | 'epStatus' | 'image' | 'url'>;
 type SyncedEpisode = EpisodeRow & { remoteWatchTime: string | null };
+type EpisodeSchedule = BroadcastSchedule & { airWeekday?: number };
 type AutoWatchQueueItem = { subjectId: number; seasonKey: string };
 const AUTO_WATCH_QUEUE_SETTING = 'auto_watch_queue';
 const BROADCAST_REFRESH_SETTING = 'broadcast_catalog_refresh_needed';
@@ -456,10 +457,16 @@ async function getBroadcastCatalog(client: BangumiClient, repository: SyncReposi
 export function applyBroadcastOverrides(
   schedules: BroadcastCatalog['schedules'],
   overrides: BroadcastOverride[]
-): BroadcastCatalog['schedules'] {
-  const corrected = new Map(schedules);
+): Map<number, EpisodeSchedule> {
+  const corrected = new Map<number, EpisodeSchedule>(schedules);
   for (const override of overrides) {
     const schedule = corrected.get(override.subjectId) ?? { airDate: '', airTime: '', dayOffset: 0 };
+    if ('airWeekday' in override) {
+      corrected.set(override.subjectId, {
+        ...schedule, airWeekday: override.airWeekday, airTime: override.airTime, source: '本地修正'
+      });
+      continue;
+    }
     corrected.set(override.subjectId, {
       airDate: schedule.airDate ? shiftAirDate(schedule.airDate, override.dateShiftDays) : override.airDate,
       airTime: override.airTime || schedule.airTime,
@@ -473,7 +480,7 @@ export function applyBroadcastOverrides(
 async function getAllSubjectEpisodes(
   client: BangumiClient,
   subject: SyncedSubject,
-  broadcastTimes: BroadcastCatalog['schedules'],
+  broadcastTimes: Map<number, EpisodeSchedule>,
   previousEpisodes: EpisodeRow[]
 ): Promise<SyncedEpisode[]> {
   const limit = 1000;
@@ -515,10 +522,23 @@ async function getAllSubjectEpisodes(
   const episodes = remoteEpisodes.map((episode) => mapEpisode(subject, episode, schedule));
 
   const firstEpisode = episodes.find((episode) => episode.episodeType === 0 && episode.ep === 1);
+  let shift = 0;
   if (schedule?.airDate && firstEpisode && Date.parse(firstEpisode.airdate) - Date.parse(schedule.airDate) === 7 * 24 * 60 * 60 * 1000) {
-    return episodes.map((episode) => ({ ...episode, airdate: shiftAirDate(episode.airdate, -7) }));
+    shift = -7;
   }
-  return episodes;
+  if (schedule?.airWeekday) {
+    // Derive one shift from regular episodes after timezone conversion. A delayed
+    // episode or an early premiere must not change the gaps between episodes.
+    const counts = new Map<number, number>();
+    for (const episode of episodes) {
+      if (episode.episodeType !== 0) continue;
+      const weekday = weekdayFromDate(episode.airdate);
+      if (weekday) counts.set(weekday, (counts.get(weekday) ?? 0) + 1);
+    }
+    const regular = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (regular) shift += nearestWeekdayShift(regular, schedule.airWeekday);
+  }
+  return shift ? episodes.map(episode => ({ ...episode, airdate: shiftAirDate(episode.airdate, shift) })) : episodes;
 }
 
 function classifySubject(

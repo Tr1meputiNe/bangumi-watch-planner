@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import CoverImage from '../CoverImage.js';
 import type { CalendarDay, CalendarSubject } from '../../server/types.js';
-import { compareAirTime, todayInShanghai, weekdayFromDate } from '../../shared/date.js';
-import { displaySubjectName } from '../../shared/format.js';
+import { compareAirTime, isValidAirTime, todayInShanghai, weekdayFromDate } from '../../shared/date.js';
+import { displaySubjectName, weekdayLabels } from '../../shared/format.js';
 import { deleteBroadcastOverride, saveBroadcastOverride } from '../api.js';
 import { MotionValue, motionStyle } from '../motion.js';
 import '../secondary-views.css';
@@ -65,7 +65,7 @@ export default function CalendarView({
               <div className="calendar-items">
                 {day.items.length === 0 ? <p className="calendar-day-empty">暂无放送</p> : null}
                 {orderCalendarItemsByBroadcastTime(day.items).map((item, itemIndex) => (
-                  <CalendarSubjectItem key={item.id} index={itemIndex} item={item} onChanged={onRetry} onError={onError} />
+                  <CalendarSubjectItem key={item.id} index={itemIndex} item={item} weekday={day.weekday.id} onChanged={onRetry} onError={onError} />
                 ))}
               </div>
             </section>
@@ -99,16 +99,18 @@ function orderCalendarItemsByBroadcastTime(items: CalendarSubject[]): CalendarSu
 function CalendarSubjectItem({
   index,
   item,
+  weekday,
   onChanged,
   onError
 }: {
   index: number;
   item: CalendarSubject;
+  weekday: number;
   onChanged: () => Promise<void>;
   onError: (message: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
-  const [airDate, setAirDate] = useState(item.airDate);
+  const [airWeekday, setAirWeekday] = useState(weekday);
   const [airTime, setAirTime] = useState(item.airTime);
   const [saving, setSaving] = useState(false);
   const pendingSave = useRef(false);
@@ -117,10 +119,10 @@ function CalendarSubjectItem({
 
   useEffect(() => {
     if (!editing) {
-      setAirDate(item.airDate);
+      setAirWeekday(weekday);
       setAirTime(item.airTime);
     }
-  }, [editing, item.airDate, item.airTime]);
+  }, [editing, weekday, item.airTime]);
 
   async function run(action: () => Promise<void>) {
     if (pendingSave.current) return;
@@ -140,20 +142,11 @@ function CalendarSubjectItem({
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const additionalShift = differenceInDays(item.airDate, airDate);
-    if (additionalShift === null) {
-      onError('请输入有效的播出日期');
-      return;
-    }
-    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(airTime)) {
+    if (!isValidAirTime(airTime)) {
       onError('请输入有效的播出时间');
       return;
     }
-    void run(() => saveBroadcastOverride(item.id, {
-      airDate,
-      airTime,
-      dateShiftDays: (item.localDateShiftDays ?? 0) + additionalShift
-    }));
+    void run(() => saveBroadcastOverride(item.id, { airWeekday, airTime }));
   }
 
   return (
@@ -178,8 +171,12 @@ function CalendarSubjectItem({
       </div>
       {editing ? (
           <form className="calendar-correction-form" onSubmit={submit} aria-label={`${displaySubjectName(item.name, item.nameCn)} 播出时间校正`}>
-            <label>日期<input type="date" required disabled={saving} value={airDate} onChange={(event) => setAirDate(event.target.value)} /></label>
-            <label>时间<input type="time" required disabled={saving} value={airTime} onChange={(event) => setAirTime(event.target.value)} /></label>
+            <label>播出星期
+              <select required disabled={saving} value={airWeekday} onChange={(event) => setAirWeekday(Number(event.target.value))}>
+                {weekdayLabels.map((label, index) => <option key={label} value={index + 1}>{label}</option>)}
+              </select>
+            </label>
+            <label>北京时间<input type="time" required disabled={saving} value={airTime} onChange={(event) => setAirTime(event.target.value)} /></label>
             <div>
               <button type="submit" disabled={saving}>{saving ? '保存中…' : '保存'}</button>
               {item.isLocalOverride ? (
@@ -192,15 +189,6 @@ function CalendarSubjectItem({
         ) : null}
     </article>
   );
-}
-
-function differenceInDays(from: string, to: string): number | null {
-  const toTime = Date.parse(`${to}T00:00:00Z`);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(to) || Number.isNaN(toTime) || new Date(toTime).toISOString().slice(0, 10) !== to) return null;
-  if (!from) return 0;
-  const fromTime = Date.parse(`${from}T00:00:00Z`);
-  if (Number.isNaN(fromTime)) return null;
-  return Math.round((toTime - fromTime) / 86_400_000);
 }
 
 function calendarSubjectStats(item: CalendarSubject): string {

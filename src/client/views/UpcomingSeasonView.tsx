@@ -4,7 +4,7 @@ import { ExternalLink, Link2, Pencil } from 'lucide-react';
 import SeasonMatchDialog from '../SeasonMatchDialog.js';
 import CoverImage from '../CoverImage.js';
 import type { SeasonOffset, SyncStatus, UpcomingSeasonData, UpcomingSeasonItem } from '../../server/types.js';
-import { displaySubjectName, seasonLabel } from '../../shared/format.js';
+import { displaySubjectName, seasonLabel, weekdayLabels } from '../../shared/format.js';
 import { todayInShanghai } from '../../shared/date.js';
 import { commitWithMotion, MotionValue, motionStyle } from '../motion.js';
 import '../secondary-views.css';
@@ -225,8 +225,6 @@ export default function UpcomingSeasonView({ disabled, refreshVersion, onSyncSta
     </section>
   );
 }
-
-const weekdayLabels = ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日'];
 
 function scheduledItem(item: UpcomingSeasonItem, offset: SeasonOffset): UpcomingSeasonItem {
   if (offset !== 1) return { ...item, collectionType: 1, action: null, actionLabel: '已在想看' };

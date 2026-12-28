@@ -27,13 +27,12 @@ export type BroadcastSchedule = {
   source?: BroadcastSource;
 };
 
-export type BroadcastOverride = {
+export type BroadcastOverrideInput = {
   subjectId: number;
-  airDate: string;
   airTime: string;
-  dateShiftDays: number;
-  updatedAt: string;
-};
+} & ({ airWeekday: number } | { airDate: string; dateShiftDays: number });
+
+export type BroadcastOverride = BroadcastOverrideInput & { updatedAt: string };
 
 export type SeasonEntry = {
   subjectId: number;
@@ -380,6 +379,7 @@ export type CalendarSubject = {
   nameCn: string;
   url: string;
   airDate: string;
+  firstAirDate?: string;
   airTime: string;
   airWeekday: number | null;
   image: string | null;
@@ -488,7 +488,7 @@ export type DashboardService = {
   getUpcomingSeason(offset?: SeasonOffset): Promise<UpcomingSeasonData>;
   getAnimeSubject(subjectId: number): Promise<AnimeSearchSubject>;
   saveSeasonMatch(input: SeasonMatchInput): Promise<void>;
-  saveBroadcastOverride(input: Omit<BroadcastOverride, 'updatedAt'>): Promise<void>;
+  saveBroadcastOverride(input: BroadcastOverrideInput): Promise<void>;
   deleteBroadcastOverride(subjectId: number): Promise<void>;
   syncNow(mode?: SyncMode): Promise<SyncResult>;
   startSync(mode?: SyncMode): SyncStatus;

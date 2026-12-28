@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { canAutoComplete, createDashboardService } from '../../src/server/dashboard.js';
+import { applyCalendarOverrides, canAutoComplete, createDashboardService } from '../../src/server/dashboard.js';
 import type {
   AnimeSearchSubject,
   BacklogTaskRow,
@@ -1120,6 +1120,31 @@ describe('dashboard service', () => {
     expect(setSubjectCollectionType).toHaveBeenCalledWith(501, 3);
     expect(settings.get('auto_watch_queue')).toBe('[]');
     expect((await service.getDashboard()).subjects).toEqual([expect.objectContaining({ id: 501, collectionType: 3, plannerMode: 'seasonal' })]);
+  });
+
+  it.each([
+    // The next Sunday in the source calendar must not skip today's Monday showing.
+    [7, '2026-07-26', '2026-07-05', 1, '2026-07-20'],
+    [1, '2026-07-20', '2026-07-06', 7, '2026-07-26'],
+    [7, '2026-08-02', '2026-08-02', 1, '2026-08-03'],
+    [1, '2026-07-20', '2026-07-20', 1, '2026-07-20'],
+    [3, '', '', 5, '2026-07-24']
+  ] as const)('uses the local weekday for %s (%s) without requiring a date', (from, airDate, firstAirDate, to, expected) => {
+    const days = Array.from({ length: 7 }, (_, i) => ({
+      weekday: { id: i + 1, en: '', cn: '', ja: '' },
+      items: i + 1 === from ? [{
+        id: 501, name: 'Weekly', nameCn: '', url: '', airDate, firstAirDate, airWeekday: from,
+        airTime: '23:30', image: null, ratingScore: null, rank: null, collectionDoing: null
+      }] : []
+    }));
+    const calendar = applyCalendarOverrides(days, [
+      { subjectId: 501, airWeekday: to, airTime: '00:30', updatedAt: '2026-07-19' }
+    ], '2026-07-20');
+    expect(calendar.flatMap(day => day.items)).toHaveLength(1);
+    expect(calendar[to - 1].items[0]).toMatchObject({
+      airDate: expected, airTime: '00:30', airWeekday: to, isLocalOverride: true, scheduleSource: '本地修正'
+    });
+    expect(days[from - 1].items[0].airDate).toBe(airDate);
   });
 
   it('moves corrected broadcasts to the corrected weekday and identifies the source', async () => {

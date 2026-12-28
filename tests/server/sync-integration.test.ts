@@ -617,6 +617,25 @@ describe('collection sync integration', () => {
     expect(await repository.getSubject(1)).toMatchObject({ epStatus: 0, lastWatchedAt: null });
   });
 
+  it('recomputes a weekday correction from the current source and restores it without moving the premiere', async () => {
+    const catalog = catalogFor('2026-07-19');
+    const client = clientFor({ 1: [], 3: [collection(101, 3, 12, '2026-07-01')], 4: [] }, catalog);
+    const sync = (mode: 'full' | 'incremental') =>
+      syncAnimeCollections({ username: 'sai', repository, client, today: '2026-07-19', mode });
+    await sync('full');
+    await repository.saveBroadcastOverride({ subjectId: 101, airWeekday: 4, airTime: '00:30' });
+    expect((await sync('incremental')).changedSubjectIds).toEqual([101]);
+    expect(await repository.getEpisode(1010)).toMatchObject({ airdate: '2026-07-02', airTime: '00:30' });
+
+    catalog.schedules.set(101, { airDate: '2026-07-02', airTime: '01:00', dayOffset: 1 });
+    await sync('full');
+    expect(await repository.getEpisode(1010)).toMatchObject({ airdate: '2026-07-02', airTime: '00:30' });
+    expect(await repository.getSubject(101)).toMatchObject({ airDate: '2026-07-01' });
+    await repository.deleteBroadcastOverride(101);
+    await sync('incremental');
+    expect(await repository.getEpisode(1010)).toMatchObject({ airdate: '2026-07-02', airTime: '01:00' });
+  });
+
   it.each(['21:30', ''])('refreshes only the corrected show after saving and removing a time override (source time: %s)', async airTime => {
     const catalog = catalogFor('2026-07-19');
     if (airTime) catalog.schedules.set(101, { airDate: '2026-07-01', airTime, dayOffset: 0 });

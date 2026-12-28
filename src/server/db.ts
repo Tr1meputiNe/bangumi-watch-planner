@@ -5,7 +5,7 @@ import { compareAirTime } from '../shared/date.js';
 import { episodeProgress } from '../shared/format.js';
 import type {
   BacklogTaskRow,
-  BroadcastOverride,
+  BroadcastOverrideInput,
   CollectionSnapshot,
   DashboardSubject,
   EpisodeRow,
@@ -39,7 +39,7 @@ export type Repository = SyncRepository & {
   snoozeEpisodeUntil(episodeId: number, date: string): Promise<void>;
   getLastNotificationDate(): Promise<string | null>;
   setLastNotificationDate(date: string): Promise<void>;
-  saveBroadcastOverride(input: Omit<BroadcastOverride, 'updatedAt'>): Promise<void>;
+  saveBroadcastOverride(input: BroadcastOverrideInput): Promise<void>;
   deleteBroadcastOverride(subjectId: number): Promise<void>;
   enqueueOperation(input: {
     resourceKey: string;
@@ -283,23 +283,29 @@ export function createRepository(dbPath: string): Repository {
     },
 
     async listBroadcastOverrides() {
-      return db.prepare(
-        `select subject_id as subjectId, air_date as airDate, air_time as airTime,
+      const rows = db.prepare(
+        `select subject_id as subjectId, air_date as airDate, air_time as airTime, air_weekday as airWeekday,
                 date_shift_days as dateShiftDays, updated_at as updatedAt
          from broadcast_overrides
          order by subject_id`
-      ).all() as BroadcastOverride[];
+      ).all() as Array<{
+        subjectId: number; airDate: string; airTime: string; airWeekday: number | null;
+        dateShiftDays: number; updatedAt: string;
+      }>;
+      return rows.map(({ airWeekday, airDate, dateShiftDays, ...row }) =>
+        airWeekday === null ? { ...row, airDate, dateShiftDays } : { ...row, airWeekday });
     },
 
     async saveBroadcastOverride(input) {
       db.transaction(() => {
-        db.prepare(`insert into broadcast_overrides (subject_id, air_date, air_time, date_shift_days, updated_at)
-         values (@subjectId, @airDate, @airTime, @dateShiftDays, datetime('now'))
+        db.prepare(`insert into broadcast_overrides (subject_id, air_date, air_time, air_weekday, date_shift_days, updated_at)
+         values (@subjectId, @airDate, @airTime, @airWeekday, @dateShiftDays, datetime('now'))
          on conflict(subject_id) do update set
            air_date = excluded.air_date,
            air_time = excluded.air_time,
+           air_weekday = excluded.air_weekday,
            date_shift_days = excluded.date_shift_days,
-           updated_at = excluded.updated_at`).run(input);
+           updated_at = excluded.updated_at`).run({ airDate: '', dateShiftDays: 0, airWeekday: null, ...input });
         invalidateCollectionSnapshot(input.subjectId);
       })();
     },
@@ -662,6 +668,7 @@ function migrate(db: Database.Database): void {
 
     create index if not exists pending_operations_state_id_idx on pending_operations(state, id);
   `);
+  addColumnIfMissing(db, 'broadcast_overrides', 'air_weekday', 'integer check (air_weekday between 1 and 7)');
   db.prepare("update pending_operations set state = 'queued' where state = 'running'").run();
 }
 

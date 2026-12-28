@@ -10,7 +10,7 @@ import type {
   CalendarDay
 } from './types.js';
 import { fetchBangumiData, fetchBroadcastCatalog, fetchYucUpcomingCatalog, type BroadcastSchedule } from './broadcast-schedule.js';
-import { shiftAirDate, todayInShanghai, weekdayFromDate } from '../shared/date.js';
+import { shiftAirDate, todayInShanghai, weekdayFromDate, weekdayOnOrAfter } from '../shared/date.js';
 import { getNetworkFailure, getNetworkFailureMessage } from './network-errors.js';
 import { bangumiPremiere } from './premiere.js';
 
@@ -360,11 +360,12 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
 }
 
 function mapCalendarDays(days: BangumiCalendarDay[], broadcastTimes = new Map<number, BroadcastSchedule>()): CalendarDay[] {
+  const today = todayInShanghai();
   const mappedDays = days.map((day) => ({ ...day, items: [] as ReturnType<typeof mapCalendarSubject>[] }));
   const byWeekday = new Map(mappedDays.map((day) => [day.weekday.id, day]));
   for (const day of days) {
     for (const item of day.items) {
-      const subject = mapCalendarSubject(item, day.weekday.id, broadcastTimes.get(item.id));
+      const subject = mapCalendarSubject(item, day.weekday.id, today, broadcastTimes.get(item.id));
       const weekdayId = weekdayFromDate(subject.airDate) ?? day.weekday.id;
       (byWeekday.get(weekdayId) ?? mappedDays[0]).items.push(subject);
     }
@@ -372,13 +373,16 @@ function mapCalendarDays(days: BangumiCalendarDay[], broadcastTimes = new Map<nu
   return mappedDays;
 }
 
-function mapCalendarSubject(item: BangumiCalendarDay['items'][number], weekdayId: number, schedule?: BroadcastSchedule): CalendarDay['items'][number] {
+function mapCalendarSubject(item: BangumiCalendarDay['items'][number], weekdayId: number, today: string, schedule?: BroadcastSchedule): CalendarDay['items'][number] {
+  const firstAirDate = schedule?.airDate || shiftAirDate(item.air_date ?? '', schedule?.dayOffset ?? 0);
+  const upcoming = item.air_date && schedule ? shiftAirDate(weekdayOnOrAfter(today, weekdayId), schedule.dayOffset) : '';
   return {
     id: item.id,
     name: item.name,
     nameCn: item.name_cn ?? '',
     url: normalizeBangumiUrl(item.url ?? `https://bgm.tv/subject/${item.id}`),
-    airDate: calendarAirDate(item.air_date ?? '', weekdayId, schedule),
+    firstAirDate,
+    airDate: firstAirDate > upcoming ? firstAirDate : upcoming,
     airTime: schedule?.airTime ?? '',
     airWeekday: typeof item.air_weekday === 'number' ? item.air_weekday : null,
     image: item.images?.common ?? item.images?.medium ?? item.images?.small ?? item.images?.grid ?? null,
@@ -389,22 +393,6 @@ function mapCalendarSubject(item: BangumiCalendarDay['items'][number], weekdayId
     baseScheduleSource: null,
     isLocalOverride: false
   };
-}
-
-function calendarAirDate(airDate: string, weekdayId: number, schedule?: BroadcastSchedule): string {
-  if (!airDate || !schedule) return schedule?.airDate || airDate;
-  const date = upcomingShanghaiDateForWeekday(weekdayId);
-  if (Number.isNaN(date.getTime())) return airDate;
-  const upcomingAirDate = shiftAirDate(date.toISOString().slice(0, 10), schedule.dayOffset);
-  const firstAirDate = schedule.airDate || shiftAirDate(airDate, schedule.dayOffset);
-  return firstAirDate > upcomingAirDate ? firstAirDate : upcomingAirDate;
-}
-
-function upcomingShanghaiDateForWeekday(weekdayId: number): Date {
-  const today = new Date(`${todayInShanghai()}T00:00:00Z`);
-  const todayId = today.getUTCDay() || 7;
-  const distance = (weekdayId - todayId + 7) % 7;
-  return new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() + distance));
 }
 
 function normalizeBangumiUrl(url: string): string {
