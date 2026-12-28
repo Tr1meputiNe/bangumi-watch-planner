@@ -297,7 +297,7 @@ describe('Mikan subscription choices', () => {
     fireEvent.click(toggle);
     fireEvent.click(screen.getByRole('button', { name: '高级设置' }));
     fireEvent.click(screen.getByLabelText('优先 MKV'));
-    fireEvent.click(screen.getByRole('button', { name: '一键订阅' }));
+    fireEvent.click(await screen.findByRole('button', { name: '一键订阅' }));
     expect(await screen.findByText('已开启自动下载')).toBeInTheDocument();
     expect(saves()[0].backfill).toBe(false);
     expect(saves()[0].preferMkv).toBe(false);
