@@ -838,7 +838,7 @@ describe('App', () => {
     expect(document.querySelector('.hallmark-workbench')).toBeInTheDocument();
     expect(document.querySelectorAll('.page-tabs .tab-mark')).toHaveLength(7);
     expect(document.querySelector('.app-footer')).toBeInTheDocument();
-    expect(screen.getByLabelText('接着看')).toHaveTextContent('暂无最近观看');
+    await waitFor(() => expect(screen.getByLabelText('接着看')).toHaveTextContent('暂无最近观看'));
     expect(screen.getByLabelText('今日追番').querySelector('.title-cover-reel')).not.toBeInTheDocument();
     expect(document.querySelector('.page-ambient-covers')).not.toBeInTheDocument();
     expect(document.querySelector('.page-ambient-ornament')).not.toBeInTheDocument();
