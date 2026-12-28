@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { normalizeTitle } from './broadcast-schedule.js';
+import { premiereDate } from './premiere.js';
 import type {
   BangumiClient, SeasonMatchInput, SeasonPreview, SyncRepository,
   UpcomingSeasonCandidate, UpcomingSeasonCatalog, UpcomingSeasonData, UpcomingSeasonItem
@@ -30,14 +31,44 @@ function conflict(message = '这张新番卡片已变更，请刷新后重试。
   return Object.assign(new Error(message), { statusCode: 409 });
 }
 
-export function createSeasonMatches(repository: Store, client: BangumiClient) {
-  const setting = (season: string) => 'season_matches_v1_' + season;
-  async function read(season: string) {
-    return savedMatches.parse(JSON.parse(await repository.getSetting(setting(season)) ?? '{}'));
-  }
+const setting = (season: string) => 'season_matches_v1_' + season;
+const dateKey = (id: number) => 'season_premiere_v1_' + id;
 
+async function read(repository: Store, season: string) {
+  return savedMatches.parse(JSON.parse(await repository.getSetting(setting(season)) ?? '{}'));
+}
+
+// Keep ID-only bindings readable. Premiere metadata can change after confirmation.
+async function cachedDate(repository: Store, id: number) {
+  const raw = await repository.getSetting(dateKey(id));
+  if (raw) {
+    try {
+      const value = JSON.parse(raw);
+      if (Number.isFinite(value?.expires)) return { date: premiereDate(value.date), expires: Number(value.expires) };
+    } catch { /* Ignore malformed optional metadata. */ }
+  }
+  return { date: '', expires: 0 };
+}
+
+export async function readConfirmedPremieres(repository: Store, seasons: string[]) {
+  const matches = new Map<number, { seasonKey: string; date: string }>();
+  for (const seasonKey of seasons) {
+    let saved;
+    try { saved = await read(repository, seasonKey); }
+    catch (error) {
+      if (error instanceof SyntaxError || error instanceof z.ZodError) continue;
+      throw error;
+    }
+    for (const id of Object.values(saved)) {
+      matches.set(id, { seasonKey, date: (await cachedDate(repository, id)).date });
+    }
+  }
+  return matches;
+}
+
+export function createSeasonMatches(repository: Store, client: BangumiClient, clock: () => Date = () => new Date()) {
   async function apply(catalog: UpcomingSeasonCatalog) {
-    const saved = await read(catalog.seasonKey);
+    const saved = await read(repository, catalog.seasonKey);
     // Copy rather than mutate the shared, cached Yuc results.
     const entries = new Map<number, UpcomingSeasonCandidate & MatchInfo>();
     const previews: Array<SeasonPreview & MatchInfo> = [];
@@ -47,7 +78,9 @@ export function createSeasonMatches(repository: Store, client: BangumiClient) {
       const id = saved[key];
       const owner = catalog.entries.get(id);
       if (id && (!owner || keyFor(owner) === key)) {
-        entries.set(id, { ...entry, subjectId: id, matchKey: key, manualMatch: true });
+        // Only Yuc fields belong to the card when the inferred ID differs.
+        const source = 'subjectId' in entry && entry.subjectId !== id ? catalog.sourceCards?.get(entry.subjectId) : null;
+        entries.set(id, { ...(source ?? entry), subjectId: id, matchKey: key, manualMatch: true });
       } else if ('subjectId' in entry) {
         entries.set(entry.subjectId, entry);
       } else {
@@ -64,6 +97,35 @@ export function createSeasonMatches(repository: Store, client: BangumiClient) {
     return anime;
   }
 
+  const refreshing = new Map<number, Promise<string>>();
+
+  async function rememberDate(id: number, date: string, ttl = 6 * 60 * 60_000) {
+    const expires = clock().getTime() + ttl;
+    await repository.setSetting(dateKey(id), JSON.stringify({ date, expires }));
+    return date;
+  }
+
+  async function fillDate(id: number, stale = false) {
+    const cached = await cachedDate(repository, id);
+    if (stale || !client.getAnimeSubject || cached.expires > clock().getTime()) return { date: cached.date, pending: false };
+    // The season view polls while matching, so limit concurrent lookups and
+    // return the last known date promptly if Bangumi is slow.
+    let work = refreshing.get(id);
+    if (!work) {
+      if (refreshing.size >= 2) return { date: cached.date, pending: true };
+      work = lookup(id).then(
+        anime => rememberDate(id, premiereDate(anime.airDate)),
+        () => rememberDate(id, cached.date, 60_000)
+      ).finally(() => refreshing.delete(id));
+      refreshing.set(id, work);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const date = await Promise.race([work, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 750); })]);
+      return { date: date ?? cached.date, pending: date === null };
+    } finally { clearTimeout(timer); }
+  }
+
   let writing = Promise.resolve();
   function save(input: SeasonMatchInput, load: () => Promise<{ page: UpcomingSeasonData; catalog?: UpcomingSeasonCatalog }>) {
     // Serialize read/modify/write across tabs. The previous id is the card
@@ -75,7 +137,7 @@ export function createSeasonMatches(repository: Store, client: BangumiClient) {
       if (catalog?.seasonKey !== seasonKey || page.seasonKey !== seasonKey || !page.available || page.stale ||
         rows.length !== 1 || rows[0].seasonKey !== seasonKey ||
         rows[0].id !== previousSubjectId || (previousSubjectId !== null && !rows[0].manualMatch)) throw conflict();
-      const saved = await read(seasonKey);
+      const saved = await read(repository, seasonKey);
       if (id === null) {
         delete saved[key];
       } else {
@@ -83,7 +145,8 @@ export function createSeasonMatches(repository: Store, client: BangumiClient) {
         if ((owner && keyFor(owner) !== key) || page.items.some(row => row.id === id)) {
           throw conflict('这部动画已经匹配本季的另一张卡片。');
         }
-        await lookup(id);
+        const anime = await lookup(id);
+        await rememberDate(id, premiereDate(anime.airDate));
         // A renamed Yuc card has a new key. Only an explicit selection can
         // reclaim its ID, and only when no current card owns that ID.
         for (const [priorKey, assigned] of Object.entries(saved)) {
@@ -97,5 +160,5 @@ export function createSeasonMatches(repository: Store, client: BangumiClient) {
     return result;
   }
 
-  return { apply, lookup, save };
+  return { apply, lookup, save, fillDate };
 }

@@ -16,20 +16,25 @@ import type {
 } from './types.js';
 import { BangumiApiError } from './bangumi-client.js';
 import { getSafeSyncErrorMessage } from './sync-errors.js';
-import { watchedEpisodeCount } from './db.js';
+import { RESET_BROADCAST_FINGERPRINT, watchedEpisodeCount } from './db.js';
 import { isValidDateString } from './reminders.js';
 import { shiftAirDate, todayInShanghai } from '../shared/date.js';
-import { firstDateOfSeason, previousSeasonKey, seasonKeyForDate } from './season-window.js';
-import { readBroadcastCatalogSnapshot, serializeBroadcastCatalog } from './broadcast-catalog-cache.js';
+import { earliestPremiereDate, firstDateOfSeason, nextSeasonKey, previousSeasonKey, seasonKeyForDate } from './season-window.js';
+import { BROADCAST_CATALOG_SETTING, readBroadcastCatalogSnapshot, serializeBroadcastCatalog } from './broadcast-catalog-cache.js';
+import { bangumiPremiere, premiereDate } from './premiere.js';
+import { readConfirmedPremieres } from './season-matches.js';
 
 type SyncedSubject = Pick<SubjectRow, 'id' | 'name' | 'nameCn' | 'eps' | 'epStatus' | 'image' | 'url'>;
 type SyncedEpisode = EpisodeRow & { remoteWatchTime: string | null };
 type AutoWatchQueueItem = { subjectId: number; seasonKey: string };
 const AUTO_WATCH_QUEUE_SETTING = 'auto_watch_queue';
-const BROADCAST_CATALOG_SETTING = 'broadcast_catalog_snapshot_v1';
 const BROADCAST_REFRESH_SETTING = 'broadcast_catalog_refresh_needed';
 // ponytail: one local account, replace with a repository transaction if multi-account writes are added.
 let autoWatchQueueMutation: Promise<void> = Promise.resolve();
+
+function invalidPage() {
+  return new BangumiApiError('Bangumi returned inconsistent collection data', 502, undefined, 'invalid-response');
+}
 
 export async function queueAutoWatchSubject(
   repository: Pick<SyncRepository, 'getSetting' | 'setSetting'>,
@@ -75,24 +80,37 @@ export async function syncAnimeCollections({
   let broadcastOverrides: BroadcastOverride[] = [];
   const groups = await Promise.all(([1, 3, 4] as const).map(async (collectionType) => {
     const first = await client.getAnimeCollections(username, collectionType, pageSize, 0);
-    return { collectionType, pages: [first] };
+    if (!Number.isSafeInteger(first?.total) || first.total < 0 || !Array.isArray(first.data)) throw invalidPage();
+    const limit = first.total === 0 ? pageSize : first.limit ?? pageSize;
+    if (!Number.isSafeInteger(limit) || limit < 1 || (!first.data.length && first.total)) throw invalidPage();
+    return { collectionType, pages: [first], limit };
   }));
   // Share the same limit across all lists and retain page order on slow connections.
-  const remaining = groups.flatMap(({ collectionType, pages }) => Array.from(
-    { length: Math.ceil(pages[0].total / pageSize) - 1 },
-    (_, index) => ({ collectionType, pages, page: index + 1 })
+  const remaining = groups.flatMap(({ collectionType, pages, limit }) => Array.from(
+    { length: Math.ceil(pages[0].total / limit) - 1 },
+    (_, index) => ({ collectionType, pages, limit, page: index + 1 })
   ));
-  await runWithConcurrency(remaining, 3, async ({ collectionType, pages, page }) => {
-    pages[page] = await client.getAnimeCollections(username, collectionType, pageSize, page * pageSize);
+  await runWithConcurrency(remaining, 3, async ({ collectionType, pages, limit, page }) => {
+    pages[page] = await client.getAnimeCollections(username, collectionType, limit, page * limit);
   });
+  // Missing pages must not be mistaken for removed titles during reconciliation.
+  for (const { pages } of groups) {
+    if (pages.some(page => !Array.isArray(page?.data) || page.total !== pages[0].total)
+      || pages.reduce((count, page) => count + page.data.length, 0) !== pages[0].total) throw invalidPage();
+  }
   const collections: Array<{ collectionType: BangumiCollectionType; collection: BangumiSubjectCollection }> =
     groups.flatMap(({ collectionType, pages }) => pages.flatMap(({ data }) =>
       data.map((collection) => ({ collectionType, collection }))));
 
+  const remoteIds = new Set<number>();
+  for (const { collection } of collections) {
+    const id = subjectIdOf(collection);
+    if (remoteIds.has(id)) throw invalidPage();
+    remoteIds.add(id);
+  }
   const snapshots = new Map(
     (await repository.listCollectionSnapshots()).map((snapshot) => [snapshot.subjectId, snapshot])
   );
-  const remoteIds = new Set(collections.map(({ collection }) => collection.subject.id ?? collection.subject_id));
   const removedSubjectIds: number[] = [];
   const reconciled: typeof collections = [];
   if (client.getSubjectCollection) {
@@ -108,7 +126,8 @@ export async function syncAnimeCollections({
       if (remoteIds.has(subjectId) || protectedSubjectIds?.has(subjectId)) continue;
       const detail = await client.getSubjectCollection(subjectId);
       if (protectedSubjectIds?.has(subjectId)) continue;
-      if (detail) {
+      if (detail !== null) {
+        if (subjectIdOf(detail) !== subjectId) throw invalidPage();
         reconciled.push({ collectionType: detail.type as BangumiCollectionType, collection: detail });
       } else {
         await repository.deleteSubject(subjectId);
@@ -118,6 +137,14 @@ export async function syncAnimeCollections({
     }
   }
   collections.push(...reconciled);
+
+  // The reservation check and local display must use the same Bangumi date.
+  // A schedule-only fallback below never triggers an early collection write.
+  for (const entry of collections) {
+    const subject = entry.collection.subject;
+    const date = bangumiPremiere(subject);
+    if (date !== (subject.date ?? '')) entry.collection = { ...entry.collection, subject: { ...subject, date } };
+  }
 
   const preliminaryChanges = incremental
     ? collections.filter((entry) => snapshotChanged(snapshots.get(subjectIdOf(entry.collection)), entry))
@@ -140,16 +167,30 @@ export async function syncAnimeCollections({
     await startSeasonalSubjects(collections, broadcastCatalog.seasonWindow, client, repository, today, protectedSubjectIds);
   }
 
+  // A confirmed schedule can acquire a date without a change to the collection.
+  // Include that fallback in the saved fingerprint so the next refresh sees it.
+  for (const entry of collections) {
+    if (entry.collectionType !== 1) continue;
+    const subject = entry.collection.subject;
+    const date = subject.date ?? '';
+    const schedule = premiereDate(broadcastCatalog?.schedules.get(subjectIdOf(entry.collection))?.airDate);
+    if (schedule.length > date.length && schedule.startsWith(date)) {
+      entry.collection = { ...entry.collection, subject: { ...subject, date: schedule } };
+    }
+  }
+
   const refreshAll = !incremental || (metadataNeedsRefresh && freshMetadata);
   const changedCollections = collections.filter((entry) => {
     const id = subjectIdOf(entry.collection);
     return !protectedSubjectIds?.has(id) && (refreshAll || snapshotChanged(snapshots.get(id), entry));
   });
   const changedSubjectIds = new Set(removedSubjectIds);
-  const lastSyncAt = await repository.getSetting('last_sync_at');
-  const broadcastSchedules = broadcastCatalog
-    ? applyBroadcastOverrides(broadcastCatalog.schedules, broadcastOverrides)
-    : new Map<number, BroadcastSchedule>();
+  const broadcastSchedules = applyBroadcastOverrides(broadcastCatalog?.schedules ?? new Map(), broadcastOverrides);
+  // A manual match can classify a title the user already started. It must
+  // never enqueue an automatic change to a Bangumi collection.
+  const current = seasonKeyForDate(new Date(today + 'T12:00:00+08:00'));
+  const confirmed = changedCollections.some(entry => entry.collectionType === 3)
+    ? await readConfirmedPremieres(repository, [current, nextSeasonKey(current)]) : null;
 
   let processedSubjects = 0;
   let totalSubjects = changedCollections.length + removedSubjectIds.length;
@@ -174,14 +215,17 @@ export async function syncAnimeCollections({
     const existing = await repository.getSubject(subject.id);
     if (deferProtected(subject.id)) return;
     const classificationWindow = freshMetadata || !existing?.plannerMode ? broadcastCatalog?.seasonWindow : undefined;
+    const match = collectionType === 3 ? confirmed?.get(subject.id) : undefined;
+    const airDate = collection.subject.date || match?.date || null;
     const classification = classifySubject(collectionType, collection, classificationWindow, existing, today, queued.get(subject.id));
+    const airYear = airDate ? Number(airDate.slice(0, 4)) : null;
 
     if (collectionType === 1 || collectionType === 2 || collectionType === 5) {
       await repository.upsertSubject({
         ...subject,
         ...classification,
-        airDate: getAirDate(collection.subject.date),
-        airYear: getAirYear(collection.subject.date),
+        airDate,
+        airYear,
         totalEpisodesKnown: subject.eps > 0,
         completedAt: collectionType === 2 ? existing?.completedAt ?? new Date().toISOString() : null
       });
@@ -189,7 +233,9 @@ export async function syncAnimeCollections({
     } else {
       const previousEpisodes = existing ? await repository.listSubjectProgressEpisodes(subject.id) : [];
       const previousTypes = new Map(previousEpisodes.map((episode) => [episode.id, episode.collectionType]));
-      const episodes = await getAllSubjectEpisodes(client, subject, broadcastSchedules, previousEpisodes, broadcastOverrides, lastSyncAt);
+      // Reuse old times only during a source outage. A removed local correction is not a source.
+      const reuseTimes = !freshMetadata && snapshots.get(subject.id)?.fingerprint !== RESET_BROADCAST_FINGERPRINT;
+      const episodes = await getAllSubjectEpisodes(client, subject, broadcastSchedules, reuseTimes ? previousEpisodes : []);
       if (deferProtected(subject.id)) return;
       const remoteWatchTime = episodes
         .filter((episode) => episode.collectionType === 2
@@ -199,10 +245,16 @@ export async function syncAnimeCollections({
         .sort()
         .at(-1);
       const apiTotal = collection.subject.eps ?? 0;
-      const premiereDate = collection.subject.date ?? '';
+      const confirmedSeason = match && airDate && isValidDateString(airDate) && airDate <= today
+        && (match.seasonKey === current ? airDate >= earliestPremiereDate(current) : isEarlyPremiere(match.seasonKey, airDate, today));
+      if (classification.plannerMode === 'backlog' && confirmedSeason) {
+        classification.plannerMode = 'seasonal';
+        classification.seasonKey = match.seasonKey;
+        classification.seasonKind = 'new';
+      }
       const resolvedClassification = classification.plannerMode === 'backlog'
         && (freshMetadata || !existing?.plannerMode)
-        && (isStillUpdating(episodes, today) || (isValidDateString(premiereDate) && premiereDate >= today))
+        && (isStillUpdating(episodes, today) || (airDate && isValidDateString(airDate) && airDate >= today))
         ? { ...classification, plannerMode: 'seasonal' as const }
         : classification;
       const eps = Math.max(apiTotal, collection.ep_status, mainEpisodeCount(episodes), highestMainEpisodeNumber(episodes));
@@ -211,8 +263,8 @@ export async function syncAnimeCollections({
         ...resolvedClassification,
         eps,
         epStatus: watchedEpisodeCount({ id: subject.id, eps }, episodes),
-        airDate: getAirDate(collection.subject.date),
-        airYear: getAirYear(collection.subject.date),
+        airDate,
+        airYear,
         totalEpisodesKnown: apiTotal > 0,
         completedAt: null
       });
@@ -253,6 +305,7 @@ export async function syncAnimeCollections({
       } catch (error) {
         if (!(error instanceof BangumiApiError)) throw error;
         if (deferProtected(subjectIdOf(entry.collection))) return;
+        await repository.invalidateCollectionSnapshot(subjectIdOf(entry.collection));
         firstSubjectError ??= error;
         failures.push({
           subjectId: subjectIdOf(entry.collection),
@@ -269,7 +322,7 @@ export async function syncAnimeCollections({
     throw firstSubjectError;
   }
 
-  if (freshMetadata) await repository.setSetting(BROADCAST_REFRESH_SETTING, subjectsFailed ? 'true' : 'false');
+  if (freshMetadata) await repository.setSetting(BROADCAST_REFRESH_SETTING, 'false');
   await repository.setSetting('last_sync_at', new Date().toISOString());
   failures.sort((a, b) => a.subjectId - b.subjectId);
   const failureSummary = failures.slice(0, 3).map((failure) => `${failure.subjectName}：${failure.error}`).join('；');
@@ -421,35 +474,43 @@ async function getAllSubjectEpisodes(
   client: BangumiClient,
   subject: SyncedSubject,
   broadcastTimes: BroadcastCatalog['schedules'],
-  previousEpisodes: EpisodeRow[] = [],
-  overrides: BroadcastOverride[] = [],
-  lastSyncAt: string | null = null
+  previousEpisodes: EpisodeRow[]
 ): Promise<SyncedEpisode[]> {
   const limit = 1000;
   let offset = 0;
   let total = Number.POSITIVE_INFINITY;
   const remoteEpisodes: BangumiEpisodeCollection[] = [];
+  const ids = new Set<number>();
   let schedule = broadcastTimes.get(subject.id);
 
   while (offset < total) {
     const page = await client.getSubjectEpisodes(subject.id, limit, offset);
-    total = page.total ?? offset + page.data.length;
-    remoteEpisodes.push(...page.data);
-    if (page.data.length === 0) break;
-    offset += limit;
+    if (!Array.isArray(page?.data) || page.total === undefined) throw invalidPage();
+    if (!offset) total = page.total;
+    if (!Number.isSafeInteger(total) || total < 0 || page.total !== total
+      || (page.offset !== undefined && page.offset !== offset) || offset + page.data.length > total
+      || (!page.data.length && offset < total)) throw invalidPage();
+    for (const row of page.data) {
+      const ep = row?.episode;
+      if (!Number.isSafeInteger(ep?.id) || ep.id <= 0 || ids.has(ep.id)
+        || typeof ep.name !== 'string' || !Number.isFinite(ep.sort)
+        || !Number.isInteger(ep.type) || !Number.isInteger(row.type)
+        || (ep.subject_id !== undefined && ep.subject_id !== subject.id)) throw invalidPage();
+      ids.add(ep.id);
+      remoteEpisodes.push(row);
+    }
+    offset += page.data.length;
   }
 
-  if (!schedule) {
+  if (!schedule && previousEpisodes.length) {
     const previous = new Map(previousEpisodes.map((episode) => [episode.id, episode]));
     const reference = remoteEpisodes.find(({ episode }) => isValidDateString(episode.airdate ?? '')
       && isValidDateString(previous.get(episode.id)?.airdate ?? ''));
     const prior = reference ? previous.get(reference.episode.id) : undefined;
-    const override = overrides.find((item) => item.subjectId === subject.id);
-    const overrideChanged = override && (!lastSyncAt || Date.parse(override.updatedAt) > Date.parse(lastSyncAt));
-    const dayOffset = overrideChanged ? override.dateShiftDays : prior && reference
+    const dayOffset = prior && reference
       ? Math.round((Date.parse(prior.airdate) - Date.parse(reference.episode.airdate ?? '')) / 86_400_000)
-      : override?.dateShiftDays ?? 0;
-    schedule = { airDate: '', airTime: override?.airTime || previousEpisodes.find((episode) => episode.airTime)?.airTime || '', dayOffset };
+      : 0;
+    schedule = { airDate: '', airTime: previousEpisodes.find((episode) => episode.airTime)?.airTime || '', dayOffset };
   }
   const episodes = remoteEpisodes.map((episode) => mapEpisode(subject, episode, schedule));
 
@@ -530,7 +591,10 @@ function snapshotChanged(
 }
 
 function subjectIdOf(collection: BangumiSubjectCollection): number {
-  return collection.subject.id ?? collection.subject_id;
+  const id = collection?.subject?.id ?? collection?.subject_id;
+  if (!collection?.subject || !Number.isSafeInteger(id) || id <= 0
+    || (collection.subject_id !== undefined && collection.subject_id !== id)) throw invalidPage();
+  return id;
 }
 
 function remoteUpdatedAt(collection: BangumiSubjectCollection): string | null {
@@ -606,16 +670,6 @@ function highestMainEpisodeNumber(episodes: EpisodeRow[]): number {
     return Number.isFinite(progress) && progress > 0 ? Math.max(highest, Math.ceil(progress)) : highest;
   }, 0);
 }
-
-function getAirYear(date: string | undefined): number | null {
-  return date && isValidDateString(date) ? Number(date.slice(0, 4)) : null;
-}
-
-function getAirDate(date: string | undefined): string | null {
-  return date && isValidDateString(date) ? date : null;
-}
-
-
 
 async function runWithConcurrency<T>(
   items: T[],

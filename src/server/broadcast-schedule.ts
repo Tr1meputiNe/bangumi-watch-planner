@@ -73,13 +73,18 @@ export async function fetchBroadcastCatalog(
   const seasonWindow = upcoming.available !== false && upcomingWindow.anchorDate <= today
     ? upcomingWindow
     : buildSeasonWindow(today, current, previous);
-  const schedules = new Map([
-    ...dataTimes,
-    ...indexTimes,
-    ...seasonSchedules(previous),
-    ...seasonSchedules(current),
-    ...seasonSchedules(upcoming)
-  ]);
+  const schedules = new Map([...dataTimes, ...indexTimes]);
+  for (const season of [previous, current, upcoming]) {
+    for (const [subjectId, entry] of season.entries) {
+      if (!entry.airTime && schedules.get(subjectId)?.airTime) continue;
+      schedules.set(subjectId, {
+        airDate: entry.normalPremiereDate,
+        airTime: entry.airTime,
+        dayOffset: entry.dayOffset,
+        source: entry.scheduleSource ?? 'Yuc Wiki'
+      });
+    }
+  }
   return {
     schedules,
     seasonWindow
@@ -156,7 +161,7 @@ function unavailableSeason(seasonKey: string): SeasonCatalog {
 function mapBroadcastTimes(data: BangumiData): Map<number, BroadcastSchedule> {
   const times = new Map<number, BroadcastSchedule>();
   for (const item of data.items ?? []) {
-    const airTime = extractShanghaiTime(item.broadcast || item.begin || '');
+    const { airTime } = bangumiDataSchedule(item);
     if (!airTime) continue;
     for (const site of item.sites ?? []) {
       if (site.site !== 'bangumi') continue;
@@ -169,17 +174,12 @@ function mapBroadcastTimes(data: BangumiData): Map<number, BroadcastSchedule> {
   return times;
 }
 
-function extractShanghaiTime(value: string): string {
-  const iso = value.startsWith('R/') ? value.slice(2).split('/')[0] : value;
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '';
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Shanghai',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  }).format(date);
-}
+const shanghaiClock = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Shanghai',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false
+});
 
 function mapIndexBroadcastTimes(html: string): Map<number, BroadcastSchedule> {
   const times = new Map<number, BroadcastSchedule>();
@@ -237,15 +237,15 @@ export function parseYucWikiSeason(html: string, seasonKey: string, data: Bangum
   const entries = new Map<number, SeasonEntry>();
   for (const [cover, { sourceWeekday, gridTitle, time }] of yucWeeklySlots(cleanHtml)) {
     const detail = details.get(cover);
-    const item = findBangumiDataItem([...(detail?.titles ?? []), gridTitle], titleIndex, seasonKey);
-    const subjectId = bangumiSubjectId(item);
-    if (!item || subjectId === null) continue;
+    const aliases = [...(detail?.titles ?? []), gridTitle].map(normalizeTitle);
+    const match = findBangumiDataItem(aliases, titleIndex, seasonKey, !detail);
+    if (!match) continue;
+    const { subjectId, item, beginDate } = match;
 
     const converted = time ?? bangumiDataSchedule(item, sourceWeekday);
-    if (!converted) continue;
     const normalPremiereDate = yucPremiereDate(
       detail?.broadcastText ?? '',
-      item.begin ?? '',
+      beginDate,
       seasonKey,
       sourceWeekday,
       converted.dayOffset
@@ -288,35 +288,31 @@ export function parseYucUpcomingSeason(html: string, seasonKey: string, data: Ba
 
   const titleIndex = bangumiDataTitleIndex(data);
   const entries = new Map<number, UpcomingSeasonCandidate>();
+  const sourceCards = new Map<number, SeasonPreview>();
   const previews: SeasonPreview[] = [];
   const seen = new Set<string>();
-  const start = earliestPremiereDate(seasonKey);
-  const end = firstDateOfSeason(nextSeasonKey(seasonKey));
   for (const candidate of candidates) {
     const aliases = [candidate.name, candidate.nameCn].map(normalizeTitle).filter(Boolean);
     if (aliases.some((alias) => seen.has(alias))) continue;
     for (const alias of aliases) seen.add(alias);
 
-    // Never attach an older season or a fuzzy search result to a wishlist write.
-    const matches = new Map<number, BangumiDataItem>();
-    for (const alias of aliases) {
-      for (const item of titleIndex.get(alias) ?? []) {
-        const id = bangumiSubjectId(item);
-        const begin = new Date(item.begin ?? '');
-        if (!id || Number.isNaN(begin.getTime())) continue;
-        const day = todayInShanghai(begin);
-        if (day >= start && day < end) matches.set(id, item);
-      }
-    }
-    if (matches.size !== 1) {
+    const match = findBangumiDataItem(aliases, titleIndex, seasonKey);
+    if (!match) {
       previews.push(candidate);
       continue;
     }
-    const [[subjectId, item]] = matches;
-    if (!entries.has(subjectId)) entries.set(subjectId, { ...candidate, subjectId, name: item.title || candidate.name });
+    const { subjectId, item, beginDate } = match;
+    if (entries.has(subjectId)) continue;
+    const normalPremiereDate = candidate.normalPremiereDate || beginDate;
+    sourceCards.set(subjectId, candidate);
+    entries.set(subjectId, {
+      ...candidate, subjectId, name: item.title || candidate.name,
+      normalPremiereDate, airWeekday: weekdayFromDate(normalPremiereDate),
+      airTime: candidate.airTime || bangumiDataSchedule(item).airTime
+    });
   }
   return {
-    seasonKey, entries, previews, available: true,
+    seasonKey, entries, previews, sourceCards, available: true,
     sourceUrl: details.size ? yucWikiUrlForSeason(seasonKey) : YUC_NEW_ANIME_URL
   };
 }
@@ -394,21 +390,37 @@ function bangumiDataTitleIndex(data: BangumiData): Map<string, BangumiDataItem[]
 }
 
 function findBangumiDataItem(
-  titles: string[],
+  aliases: string[],
   titleIndex: Map<string, BangumiDataItem[]>,
-  seasonKey: string
-): BangumiDataItem | undefined {
-  for (const title of titles) {
-    const matches = titleIndex.get(normalizeTitle(title));
-    if (!matches?.length) continue;
-    return matches.find((item) => seasonKeyForBegin(item.begin) === seasonKey) ?? matches[0];
+  seasonKey: string,
+  continuing = false
+) {
+  // Only continuing shows may have premiered in an earlier quarter. Both
+  // preview and automatic start need a single ID across all title aliases.
+  const start = continuing ? '' : earliestPremiereDate(seasonKey);
+  const end = firstDateOfSeason(nextSeasonKey(seasonKey));
+  let match: { subjectId: number; item: BangumiDataItem; beginDate: string } | undefined;
+  for (const alias of new Set(aliases)) {
+    for (const item of titleIndex.get(alias) ?? []) {
+      const subjectId = bangumiSubjectId(item);
+      const beginDate = bangumiBeginDate(item.begin);
+      if (!subjectId || !beginDate || beginDate < start || beginDate >= end) continue;
+      if (match && match.subjectId !== subjectId) return undefined;
+      match = { subjectId, item, beginDate };
+    }
   }
-  return undefined;
+  return match;
 }
 
-function seasonKeyForBegin(begin?: string): string {
-  const date = new Date(begin ?? '');
-  return Number.isNaN(date.getTime()) ? '' : seasonKeyForDate(date);
+const zonedTime = /T\d{2}:\d{2}.*(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+function bangumiBeginDate(begin?: string): string {
+  if (typeof begin !== 'string' || !isValidDate(begin.slice(0, 10))) return '';
+  if (begin.length === 10) return begin;
+  const zoned = zonedTime.test(begin);
+  const instant = new Date(zoned ? begin : begin + 'Z');
+  if (Number.isNaN(instant.getTime())) return '';
+  return zoned ? todayInShanghai(instant) : begin.slice(0, 10);
 }
 
 function bangumiSubjectId(item?: BangumiDataItem): number | null {
@@ -428,32 +440,30 @@ function normalizeYucTime(hour: number, minute: number): { airTime: string; dayO
   };
 }
 
-function bangumiDataSchedule(item: BangumiDataItem, sourceWeekday: number): { airTime: string; dayOffset: number } | null {
+function bangumiDataSchedule(item: BangumiDataItem, sourceWeekday?: number) {
   const iso = (item.broadcast?.startsWith('R/') ? item.broadcast.slice(2).split('/')[0] : item.broadcast) || item.begin || '';
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return null;
-  const actualDate = todayInShanghai(date);
-  const actualWeekday = new Date(`${actualDate}T00:00:00Z`).getUTCDay() || 7;
-  const offset = (actualWeekday - sourceWeekday + 7) % 7;
+  // A date-only or midnight UTC placeholder is not evidence of an 08:00 broadcast.
+  if (!zonedTime.test(iso) || !isValidDate(iso.slice(0, 10)) || Number.isNaN(date.getTime())
+    || (!item.broadcast && date.getTime() % 86_400_000 === 0)) return { airTime: '', dayOffset: 0 };
+  const actualWeekday = sourceWeekday && weekdayFromDate(todayInShanghai(date));
+  const offset = actualWeekday && sourceWeekday ? (actualWeekday - sourceWeekday + 7) % 7 : 0;
   return {
-    airTime: extractShanghaiTime(date.toISOString()),
+    airTime: shanghaiClock.format(date),
     dayOffset: offset === 6 ? -1 : offset
   };
 }
 
 function yucPremiereDate(
   broadcastText: string,
-  begin: string,
+  beginDate: string,
   seasonKey: string,
   sourceWeekday: number,
   dayOffset: number
 ): string {
-  const explicitDate = extractYucDate(broadcastText, seasonKey);
-  const beginDate = new Date(begin);
-  const fallback = Number.isNaN(beginDate.getTime())
-    ? firstDateOfSeason(seasonKey)
-    : shiftAirDate(todayInShanghai(beginDate), -dayOffset);
-  const sourceDate = alignDateToWeekday(explicitDate || fallback, sourceWeekday);
+  const firstDate = extractYucDate(broadcastText, seasonKey) || shiftAirDate(beginDate, -dayOffset);
+  if (!firstDate) return '';
+  const sourceDate = alignDateToWeekday(firstDate, sourceWeekday);
   return shiftAirDate(sourceDate, dayOffset);
 }
 
@@ -462,7 +472,7 @@ function extractYucDate(value: string, seasonKey: string): string {
   const match = matches.find((candidate, index) => {
     const end = matches[index + 1]?.index ?? value.length;
     return !value.slice(candidate.index, end).includes('先行');
-  }) ?? matches.at(-1);
+  });
   if (!match) return '';
   const [, seasonYear, quarter] = seasonKey.match(/^(\d{4})Q([1-4])$/) ?? [];
   const month = Number(match[1]);
@@ -478,15 +488,6 @@ function alignDateToWeekday(date: string, weekday: number): string {
   if (Number.isNaN(parsed.getTime())) return date;
   const currentWeekday = parsed.getUTCDay() || 7;
   return shiftAirDate(date, (weekday - currentWeekday + 7) % 7);
-}
-
-function seasonSchedules(catalog: SeasonCatalog): Map<number, BroadcastSchedule> {
-  return new Map([...catalog.entries].map(([subjectId, entry]) => [subjectId, {
-    airDate: entry.normalPremiereDate,
-    airTime: entry.airTime,
-    dayOffset: entry.dayOffset,
-    source: entry.scheduleSource ?? 'Yuc Wiki'
-  }]));
 }
 
 function chooseBroadcastLine(text: string): string {

@@ -16,6 +16,11 @@ import type {
   WishlistData
 } from './types.js';
 
+export type EpisodeProgressUpdate = Pick<EpisodeRow, 'id' | 'collectionType'> & { snoozedUntil?: string | null };
+
+// A normal fingerprint is a JSON array. This temporary value survives restarts until a successful sync.
+export const RESET_BROADCAST_FINGERPRINT = 'reset-broadcast';
+
 export type Repository = SyncRepository & {
   close(): void;
   listEpisodes(subjectId?: number): Promise<EpisodeRow[]>;
@@ -27,6 +32,7 @@ export type Repository = SyncRepository & {
   clearBacklogDateOverrides(date: string): Promise<void>;
   excludeEpisodeOnDate(date: string, episodeId: number): Promise<void>;
   getEpisode(episodeId: number): Promise<EpisodeRow | null>;
+  setEpisodeProgress(subjectId: number, changes: EpisodeProgressUpdate[]): Promise<void>;
   markEpisodeWatched(episodeId: number): Promise<void>;
   markEpisodeUnwatched(episodeId: number): Promise<void>;
   dismissEpisode(episodeId: number, dismissedAt: string): Promise<void>;
@@ -53,7 +59,7 @@ export type Repository = SyncRepository & {
   retryOperation(id: number, retryUntil: string, updatedAt: string): Promise<void>;
   dismissFailedOperation(id: number, updatedAt: string): Promise<void>;
   countPendingOperations(): Promise<number>;
-  pendingSubjectIds(): number[];
+  pendingSubjectIds(excludeOperationId?: number): number[];
 };
 
 export function createRepository(dbPath: string): Repository {
@@ -66,11 +72,29 @@ export function createRepository(dbPath: string): Repository {
   const operationQuery = `select id, resource_key as resourceKey, kind, payload, rollback, attempts, state,
     retry_until as retryUntil, created_at as createdAt, updated_at as updatedAt, last_error as lastError
     from pending_operations`;
-  const setEpisodeWatched = db.transaction((episodeId: number, collectionType: 0 | 2) => {
-    const row = db.prepare(`update episodes set collection_type = ?, snoozed_until = null
-      where id = ? returning subject_id as subjectId`).get(collectionType, episodeId) as { subjectId: number } | undefined;
-    if (row) updateWatchedEpisodeCount(db, row.subjectId);
+  const updateEpisode = db.prepare(`update episodes set collection_type = @collectionType, snoozed_until = @snoozedUntil
+    where id = @id and subject_id = @subjectId
+      and (collection_type is not @collectionType or (@restoreSnooze and snoozed_until is not @snoozedUntil))`);
+  const setProgress = db.transaction((subjectId: number, changes: EpisodeProgressUpdate[]) => {
+    let updated = 0;
+    for (const { id, collectionType, snoozedUntil } of changes) {
+      // A repeated acknowledgement must leave any newer reminder alone.
+      updated += updateEpisode.run({
+        subjectId, id, collectionType, snoozedUntil: snoozedUntil ?? null, restoreSnooze: Number(snoozedUntil !== undefined)
+      }).changes;
+    }
+    if (updated) updateWatchedEpisodeCount(db, subjectId);
   });
+  function setEpisodeWatched(id: number, collectionType: 0 | 2) {
+    const subjectId = db.prepare('select subject_id from episodes where id = ?').pluck().get(id) as number | undefined;
+    if (subjectId !== undefined) setProgress(subjectId, [{ id, collectionType }]);
+  }
+
+  function invalidateCollectionSnapshot(subjectId: number, fingerprint = '') {
+    // Keep the id for removal reconciliation, even when a refresh fails repeatedly.
+    db.prepare('update collection_snapshots set fingerprint = ? where subject_id = ? and fingerprint != ?')
+      .run(fingerprint, subjectId, RESET_BROADCAST_FINGERPRINT);
+  }
 
   return {
     close() {
@@ -241,8 +265,8 @@ export function createRepository(dbPath: string): Repository {
       const where = ['collection_type = 1'];
       const params: unknown[] = [];
       if (query) {
-        where.push("coalesce(nullif(name_cn, ''), name) like ? collate nocase");
-        params.push(`%${query}%`);
+        where.push('(instr(lower(name), lower(?)) > 0 or instr(lower(name_cn), lower(?)) > 0)');
+        params.push(query, query);
       }
       if (year === 'unknown') {
         where.push('air_year is null');
@@ -268,19 +292,23 @@ export function createRepository(dbPath: string): Repository {
     },
 
     async saveBroadcastOverride(input) {
-      db.prepare(
-        `insert into broadcast_overrides (subject_id, air_date, air_time, date_shift_days, updated_at)
+      db.transaction(() => {
+        db.prepare(`insert into broadcast_overrides (subject_id, air_date, air_time, date_shift_days, updated_at)
          values (@subjectId, @airDate, @airTime, @dateShiftDays, datetime('now'))
          on conflict(subject_id) do update set
            air_date = excluded.air_date,
            air_time = excluded.air_time,
            date_shift_days = excluded.date_shift_days,
-           updated_at = excluded.updated_at`
-      ).run(input);
+           updated_at = excluded.updated_at`).run(input);
+        invalidateCollectionSnapshot(input.subjectId);
+      })();
     },
 
     async deleteBroadcastOverride(subjectId) {
-      db.prepare('delete from broadcast_overrides where subject_id = ?').run(subjectId);
+      db.transaction(() => {
+        const removed = db.prepare('delete from broadcast_overrides where subject_id = ?').run(subjectId);
+        if (removed.changes) invalidateCollectionSnapshot(subjectId, RESET_BROADCAST_FINGERPRINT);
+      })();
     },
 
     async listCollectionSnapshots() {
@@ -302,6 +330,10 @@ export function createRepository(dbPath: string): Repository {
            fingerprint = excluded.fingerprint,
            synced_at = excluded.synced_at`
       ).run(snapshot);
+    },
+
+    async invalidateCollectionSnapshot(subjectId) {
+      invalidateCollectionSnapshot(subjectId);
     },
 
     async deleteCollectionSnapshot(subjectId) {
@@ -385,8 +417,9 @@ export function createRepository(dbPath: string): Repository {
         .run(updatedAt, id);
     },
 
-    pendingSubjectIds() {
-      const keys = db.prepare("select distinct resource_key from pending_operations where state in ('queued', 'running', 'paused') and resource_key like 'subject:%'").pluck().all() as string[];
+    pendingSubjectIds(excludeOperationId = -1) {
+      const keys = db.prepare(`select distinct resource_key from pending_operations
+        where id != ? and state in ('queued', 'running', 'paused') and resource_key like 'subject:%'`).pluck().all(excludeOperationId) as string[];
       return keys.map(key => Number(key.slice('subject:'.length)));
     },
 
@@ -487,6 +520,10 @@ export function createRepository(dbPath: string): Repository {
 
     async getEpisode(episodeId) {
       return selectEpisodes(db, 'where id = ?', [episodeId])[0] ?? null;
+    },
+
+    async setEpisodeProgress(subjectId, changes) {
+      setProgress(subjectId, changes);
     },
 
     async markEpisodeWatched(episodeId) {

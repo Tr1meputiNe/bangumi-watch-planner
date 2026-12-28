@@ -2,6 +2,8 @@ import { z } from 'zod';
 import { buildSeasonWindow, nextSeasonKey, seasonKeyForDate } from './season-window.js';
 import type { BroadcastCatalog } from './types.js';
 
+export const BROADCAST_CATALOG_SETTING = 'broadcast_catalog_snapshot_v1';
+
 const source = z.enum(['Yuc Wiki', 'Bangumi Data', 'Bangumi Index', 'Bangumi', '本地修正']);
 const seasonKey = z.string().regex(/^\d{4}Q[1-4]$/);
 const id = z.number().int().positive();

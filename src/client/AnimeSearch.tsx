@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState, type FormEvent } from 'react';
 import type { AnimeSearchResult, SyncStatus } from '../server/types.js';
-import { displaySubjectName } from '../shared/format.js';
+import { displaySubjectName, premiereLabel } from '../shared/format.js';
 import { addSubjectToWatching, addSubjectToWishlist, resumeHeldSubject, searchAnime, startSubject } from './api.js';
 import CoverImage from './CoverImage.js';
 import { commitWithMotion, MotionValue, motionStyle } from './motion.js';
@@ -15,17 +15,19 @@ export function useAnimeSearch(
   showError: (message: string) => void
 ) {
   const [search, setSearch] = useState<SearchState>({ error: null, keyword: '', resultKeyword: null, results: [] });
-  const [pendingIds, setPendingIds] = useState(new Set<number>());
+  const [pendingActions, setPendingActions] = useState(new Map<number, SearchDestination>());
   const [searching, setSearching] = useState(false);
-  const actions = useRef(new Set<number>());
+  const actions = useRef(new Map<number, SearchDestination>());
   const request = useRef(0);
   const submittedKeyword = useRef('');
   const searchPending = useRef(false);
+  const refreshAfterAction = useRef(false);
 
   const runSearch = useCallback(async (keyword: string, background: boolean) => {
     const version = ++request.current;
     if (!background) {
       submittedKeyword.current = keyword;
+      refreshAfterAction.current = false;
       searchPending.current = Boolean(keyword);
       setSearching(Boolean(keyword));
       if (!keyword) {
@@ -38,7 +40,12 @@ export function useAnimeSearch(
       const results = await searchAnime(keyword);
       if (version !== request.current) return;
       commitWithMotion(() => {
-        if (version === request.current) setSearch((current) => ({ ...current, error: null, resultKeyword: keyword, results }));
+        if (version !== request.current) return;
+        setSearch((current) => ({ ...current, error: null, resultKeyword: keyword, results }));
+        if (!background) {
+          searchPending.current = false;
+          setSearching(false);
+        }
       });
     } catch (error) {
       if (version !== request.current) return;
@@ -48,9 +55,6 @@ export function useAnimeSearch(
         showError(message);
       } else {
         setSearch((current) => ({ ...current, resultKeyword: keyword, error: message, results: [] }));
-      }
-    } finally {
-      if (!background && version === request.current) {
         searchPending.current = false;
         setSearching(false);
       }
@@ -58,7 +62,9 @@ export function useAnimeSearch(
   }, [showError]);
 
   const refresh = useCallback(async () => {
-    if (!submittedKeyword.current || searchPending.current || actions.current.size) return;
+    if (!submittedKeyword.current || searchPending.current) return;
+    refreshAfterAction.current = actions.current.size > 0;
+    if (refreshAfterAction.current) return;
     await runSearch(submittedKeyword.current, true);
   }, [runSearch]);
 
@@ -73,8 +79,8 @@ export function useAnimeSearch(
     if (searchPending.current || actions.current.has(result.id)) return;
     if (destination === 'backlog' && !result.watchAction) return;
     if (destination === 'wishlist' && !result.wishlistAction) return;
-    actions.current.add(result.id);
-    setPendingIds(new Set(actions.current));
+    actions.current.set(result.id, destination);
+    setPendingActions(new Map(actions.current));
     const keyword = submittedKeyword.current;
     request.current += 1;
     const optimisticResult: AnimeSearchResult = destination === 'backlog'
@@ -93,11 +99,12 @@ export function useAnimeSearch(
           wishlistAction: null,
           wishlistActionLabel: '已在想看'
         };
-    commitWithMotion(() => setSearch((current) => ({
+    // Apply immediately so a delayed transition cannot overwrite a fast rejection.
+    setSearch((current) => ({
       ...current,
       error: null,
       results: current.results.map((item) => item.id === result.id ? optimisticResult : item)
-    })));
+    }));
 
     try {
       let backgroundStatus: SyncStatus | null = null;
@@ -133,32 +140,31 @@ export function useAnimeSearch(
       } else showError(error instanceof Error ? error.message : String(error));
     } finally {
       actions.current.delete(result.id);
-      setPendingIds(new Set(actions.current));
+      setPendingActions(new Map(actions.current));
+      if (refreshAfterAction.current && !actions.current.size) void refresh();
     }
   }
 
-  return { search, setSearch, searching, pendingIds, onSearch, onAction, refresh };
+  return { search, setSearch, searching, pendingActions, onSearch, onAction, refresh };
 }
 
 export function AnimeSearchPanel({ model, disabled }: { model: ReturnType<typeof useAnimeSearch>; disabled: boolean }) {
-  const { search, setSearch, searching, pendingIds, onSearch, onAction } = model;
+  const { search, setSearch, searching, pendingActions, onSearch, onAction } = model;
   return (
     <section className="panel anime-search-panel" aria-label="添加动画">
       <div className="panel-title compact">
-        <div><span className="panel-eyebrow">Bangumi 全站</span><h2>搜索动画</h2></div>
-        <strong><MotionValue value={search.results.length}>{search.results.length > 0 ? `${search.results.length} 个结果` : '全部动画'}</MotionValue></strong>
+        <h2>搜索动画</h2>
+        <strong><MotionValue value={search.results.length}>{search.results.length > 0 ? `${search.results.length} 个结果` : 'Bangumi 全站'}</MotionValue></strong>
       </div>
       <div className="add-subject">
         <form className="anime-search-form" onSubmit={(event) => void onSearch(event)}>
-          <label>
-            <span>搜索动画</span>
-            <input
-              value={search.keyword}
-              onChange={(event) => setSearch((current) => ({ ...current, keyword: event.target.value }))}
-              placeholder="番名、中文名或原名"
-              disabled={disabled}
-            />
-          </label>
+          <input
+            aria-label="搜索动画"
+            value={search.keyword}
+            onChange={(event) => setSearch((current) => ({ ...current, keyword: event.target.value }))}
+            placeholder="番名、中文名或原名"
+            disabled={disabled}
+          />
           <button
             type="submit"
             disabled={disabled || searching || !search.keyword.trim()}
@@ -175,12 +181,12 @@ export function AnimeSearchPanel({ model, disabled }: { model: ReturnType<typeof
           <div className="search-results">
             {search.results.map((result, index) => (
               <article key={result.id} className="search-result motion-item" style={motionStyle(index, `search-result-${result.id}`)}>
-                <a href={result.url} target="_blank" rel="noreferrer">
-                  <CoverImage src={result.image} fallback={result.nameCn || result.name} />
+                <a href={result.url} target="_blank" rel="noreferrer" aria-label={displaySubjectName(result.name, result.nameCn)}>
+                  <CoverImage src={result.image} />
                 </a>
                 <div>
                   <strong>{displaySubjectName(result.name, result.nameCn)}</strong>
-                  <p>{result.eps ? `${result.eps} 集` : '总集数未知'}</p>
+                  <p>{premiereLabel(result) || '日期待定'} · {result.eps ? `${result.eps} 集` : '总集数未知'}</p>
                 </div>
                 {!result.watchAction && !result.wishlistAction && result.collectionType !== 3 && result.watchActionLabel === result.wishlistActionLabel ? (
                   <span className="status-pill search-collection-status" data-seen={result.collectionType === 2}>{result.watchActionLabel}</span>
@@ -188,8 +194,8 @@ export function AnimeSearchPanel({ model, disabled }: { model: ReturnType<typeof
                   <button
                     type="button"
                     onClick={() => void onAction(result, 'backlog')}
-                    disabled={!result.watchAction || disabled || searching || pendingIds.has(result.id)}
-                    aria-busy={pendingIds.has(result.id)}
+                    disabled={!result.watchAction || disabled || searching || pendingActions.has(result.id)}
+                    aria-busy={pendingActions.get(result.id) === 'backlog'}
                   >
                     {result.watchActionLabel}
                   </button>
@@ -197,7 +203,8 @@ export function AnimeSearchPanel({ model, disabled }: { model: ReturnType<typeof
                     type="button"
                     className="secondary"
                     onClick={() => void onAction(result, 'wishlist')}
-                    disabled={!result.wishlistAction || disabled || searching || pendingIds.has(result.id)}
+                    disabled={!result.wishlistAction || disabled || searching || pendingActions.has(result.id)}
+                    aria-busy={pendingActions.get(result.id) === 'wishlist'}
                   >
                     {result.wishlistActionLabel}
                   </button>

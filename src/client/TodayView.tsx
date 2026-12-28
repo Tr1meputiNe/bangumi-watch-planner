@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  CalendarClock, ChevronDown, ChevronRight, CircleCheck, CloudDownload, Ellipsis, ExternalLink,
-  HardDrive, Play, Rss, Undo2, X
+  BellOff, CalendarClock, CalendarDays, ChevronDown, ChevronRight, CircleCheck, CloudDownload, Ellipsis, ExternalLink,
+  HardDrive, History, Play, Rss, Undo2, X
 } from 'lucide-react';
 import type { BacklogData, DashboardData, DashboardSubject, DashboardSubjectSummary, EpisodeRow } from '../server/types.js';
 import { displayEpisodeTitle, displaySubjectName, episodeProgress } from '../shared/format.js';
@@ -104,6 +104,7 @@ export default function TodayView({ dashboard, backlog, backlogError, onRetryBac
   const [today, setToday] = useState(dateLabel);
   const [filter, setFilter] = useState<Filter>('全部');
   const [menu, setMenu] = useState<Card | null>(null);
+  const [menuError, setMenuError] = useState('');
   const [busy, setBusy] = useState<{ id: number; action: Action } | null>(null);
   const [undo, setUndo] = useState<{ card: Card; episodeIds?: number[] } | null>(null);
   const [removed, setRemoved] = useState<number[]>([]);
@@ -149,6 +150,7 @@ export default function TodayView({ dashboard, backlog, backlogError, onRetryBac
   async function submit(card: Card, action: Action, gridEpisodeId?: number) {
     if (disabled || submitting.current) return;
     submitting.current = true;
+    setMenuError('');
     const id = gridEpisodeId ?? card.id;
     setBusy({ id, action });
     if (card.recent) keepOrder();
@@ -173,7 +175,9 @@ export default function TodayView({ dashboard, backlog, backlogError, onRetryBac
       if (media.available) void media.refresh();
       await onChanged();
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      if (dialog.current?.open && (action === '明天再看' || action === '忽略')) setMenuError(message);
+      else onError(message);
     } finally {
       submitting.current = false;
       setBusy(null);
@@ -196,7 +200,7 @@ export default function TodayView({ dashboard, backlog, backlogError, onRetryBac
     return <TodayCard key={key} batch={batch} large={large} index={index} media={media}
       disabled={locked} markingId={busy?.action === '已看' ? busy.id : undefined}
       onMark={() => void submit(card, '已看')} onThrough={item => void submit(item, '看到这里')}
-      onMore={() => setMenu(card)} onResume={keepOrder}>
+      onMore={() => { setMenuError(''); setMenu(card); }} onResume={keepOrder}>
       {subject && <WatchProgressGrid subjectTitle={card.name} totalEpisodes={subject.eps}
         episodes={subject.progressEpisodes ?? subject.mainEpisodes ?? []} disabled={locked}
         currentEpisodeId={subject.nextEpisode?.id} motionKey={`today-grid-${subject.id}`}
@@ -209,13 +213,16 @@ export default function TodayView({ dashboard, backlog, backlogError, onRetryBac
   return (
     <div className="today-feed">
       <header className="today-heading">
-        <div><h1>今日追番</h1><span>{today}</span></div>
+        <div className="page-title">
+          <h1>今日追番</h1>
+          <span className="today-date"><CalendarDays size={16} aria-hidden="true" />{today}</span>
+        </div>
         {media.available ? <div className="today-filters" role="group" aria-label="筛选更新">
           {(Object.keys(groups) as Filter[]).map((key) =>
             <button key={key} type="button" aria-pressed={selected === key} onClick={() => setFilter(key)}>
               {key} <span>{groups[key].length}</span>
             </button>)}
-        </div> : <span aria-live="polite">已播出待看 {pending.length} 集</span>}
+        </div> : <span className="page-count" aria-live="polite">已播出待看 {pending.length} 集</span>}
       </header>
 
       <section aria-label="今日追番">
@@ -233,18 +240,23 @@ export default function TodayView({ dashboard, backlog, backlogError, onRetryBac
             <header><strong>{menu.name} · 第 {menu.number} 集</strong>
               <button type="button" aria-label="关闭" onClick={() => setMenu(null)}><X size={18} /></button>
             </header>
+            {menuError && <p role="alert">{menuError}</p>}
             {media.available && <button type="button" onClick={() => { setMenu(null); media.manage(menu.subjectId); }}>
               <HardDrive size={17} />本地文件与下载</button>}
             {!menu.recent && (['明天再看', '忽略'] as const).map((action) =>
               <button type="button" key={action} disabled={locked} aria-busy={busy?.action === action}
-                onClick={() => void submit(menu, action)}>{busy?.action === action ? '处理中' : action}</button>)}
+                onClick={() => void submit(menu, action)}>
+                {busy?.action === action ? '处理中' : <>
+                  {action === '明天再看' ? <CalendarClock size={17} /> : <BellOff size={17} />}{action}
+                </>}
+              </button>)}
             <a href={menu.url} target="_blank" rel="noreferrer"><ExternalLink size={17} />打开 Bangumi</a>
           </div>
         </dialog>}
       </section>
 
       <section className="today-continue" aria-label="接着看">
-        <header><h2>继续观看</h2>
+        <header><h2><History size={21} aria-hidden="true" />继续观看</h2>
           {onOpenBacklog && <button type="button" onClick={onOpenBacklog}>全部补番 <ChevronRight size={16} /></button>}
         </header>
         {recent.length ? <div className="today-tiles">{recent.map((card, index) => renderCard([card], index))}</div> :

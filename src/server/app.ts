@@ -1,4 +1,5 @@
 import fastify from 'fastify';
+import { isValidAirTime, isValidDate } from '../shared/date.js';
 import type { MediaService } from './media.js';
 import type { MikanResult } from './mikan.js';
 import { registerMedia } from './media-routes.js';
@@ -400,24 +401,19 @@ function parseWishlistYear(value: string | undefined): number | null | 'unknown'
 }
 
 function parseBroadcastOverride(body: { airDate?: string; airTime?: string; dateShiftDays?: number } | undefined) {
-  const airDate = body?.airDate?.trim() ?? '';
-  const airTime = body?.airTime?.trim() ?? '';
+  const airDate = typeof body?.airDate === 'string' ? body.airDate.trim() : '';
+  const airTime = typeof body?.airTime === 'string' ? body.airTime.trim() : '';
   const dateShiftDays = body?.dateShiftDays;
-  const parsedDate = new Date(`${airDate}T00:00:00Z`);
-  if (
-    !/^\d{4}-\d{2}-\d{2}$/.test(airDate)
-    || Number.isNaN(parsedDate.getTime())
-    || parsedDate.toISOString().slice(0, 10) !== airDate
-  ) {
+  if (!isValidDate(airDate)) {
     throw Object.assign(new Error('airDate must be a valid YYYY-MM-DD date'), { statusCode: 400 });
   }
-  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(airTime)) {
+  if (!isValidAirTime(airTime)) {
     throw Object.assign(new Error('airTime must be a valid HH:mm time'), { statusCode: 400 });
   }
-  if (!Number.isInteger(dateShiftDays) || Math.abs(dateShiftDays as number) > 366) {
+  if (typeof dateShiftDays !== 'number' || !Number.isInteger(dateShiftDays) || Math.abs(dateShiftDays) > 366) {
     throw Object.assign(new Error('dateShiftDays must be an integer between -366 and 366'), { statusCode: 400 });
   }
-  return { airDate, airTime, dateShiftDays: dateShiftDays as number };
+  return { airDate, airTime, dateShiftDays };
 }
 
 function serializeLocalApiTokenCookie(token: string): string {

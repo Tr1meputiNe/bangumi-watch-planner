@@ -22,7 +22,7 @@ describe('shared Shanghai dates', () => {
     expect(weekdayFromDate(date)).toBe(weekday);
   });
 
-  it.each(['', 'invalid', '2026-13-01', '2026-7-1'])('rejects unparseable calendar dates: %s', (date) => {
+  it.each(['', 'invalid', '2026-13-01', '2026-7-1', '2026-02-29', '2026-04-31'])('rejects unparseable calendar dates: %s', (date) => {
     expect(weekdayFromDate(date)).toBeNull();
   });
 });

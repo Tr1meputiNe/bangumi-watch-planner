@@ -25,8 +25,7 @@
 .media-mode { display: grid; grid-template-columns: 1fr 1fr; padding: 4px; gap: 8px; background: var(--surface-soft); border-radius: 10px; }
 .media-mode button { border: 0; box-shadow: none; color: var(--muted); background: transparent; }
 .media-mode button[aria-pressed=true] { color: var(--color-accent-text); background: var(--surface); box-shadow: 0 1px 5px #20121b14; }
-.media-dialog::backdrop { background: #15101d9c; backdrop-filter: blur(5px); }
-body:has(.media-dialog[open]) { overflow: hidden; }
+.media-mode button:enabled:hover { color: var(--ink); }
 .media-head, .media-actions, .media-row, .media-summary, .media-backlog {
   display: flex;
   align-items: center;

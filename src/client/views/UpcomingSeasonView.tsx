@@ -4,7 +4,7 @@ import { ExternalLink, Link2, Pencil } from 'lucide-react';
 import SeasonMatchDialog from '../SeasonMatchDialog.js';
 import CoverImage from '../CoverImage.js';
 import type { SeasonOffset, SyncStatus, UpcomingSeasonData, UpcomingSeasonItem } from '../../server/types.js';
-import { displaySubjectName } from '../../shared/format.js';
+import { displaySubjectName, seasonLabel } from '../../shared/format.js';
 import { todayInShanghai } from '../../shared/date.js';
 import { commitWithMotion, MotionValue, motionStyle } from '../motion.js';
 import '../secondary-views.css';
@@ -130,9 +130,9 @@ export default function UpcomingSeasonView({ disabled, refreshVersion, onSyncSta
   return (
     <section className="wishlist-panel upcoming-season-panel secondary-page" aria-label="下季新番" aria-busy={loading}>
       <header className="wishlist-hero">
-        <div className="season-title">
+        <div className="page-title">
           <h1>{data.seasonKey ? seasonLabel(data.seasonKey) : seasons[offset + 1][1]}新番</h1>
-          {data.seasonKey ? <MotionValue value={items.length} className="wishlist-count">{items.length} 部</MotionValue> : null}
+          {data.seasonKey ? <MotionValue value={items.length} className="wishlist-count page-count">{items.length} 部</MotionValue> : null}
         </div>
         {data.sourceUrl ? <a className="season-source" target="_blank" rel="noreferrer" href={data.sourceUrl}>Yuc 新番表 ↗</a> : null}
       </header>
@@ -247,13 +247,8 @@ function groupByWeekday(items: UpcomingSeasonItem[]) {
 }
 
 function formatPremiere(item: UpcomingSeasonItem): string {
-  const [, month, day] = item.normalPremiereDate.match(/^\d{4}-(\d{2})-(\d{2})$/) ?? [];
-  if (!month || !day) return item.airTime ? `首播日期待定 · ${item.airTime}` : '常规播出时间待定';
-  return `首播 ${Number(month)}月${Number(day)}日 · ${item.airTime || '时间待定'}`;
-}
-
-function seasonLabel(seasonKey: string): string {
-  const [, year, quarter] = seasonKey.match(/^(\d{4})Q([1-4])$/) ?? [];
-  if (!year || !quarter) return '下季度';
-  return `${year} ${['冬', '春', '夏', '秋'][Number(quarter) - 1]}季`;
+  const [year, month, day] = item.normalPremiereDate.split('-');
+  if (!year) return item.airTime ? `首播日期待定 · ${item.airTime}` : '常规播出时间待定';
+  const date = day ? `${Number(month)}月${Number(day)}日` : month ? `${year}年${Number(month)}月` : `${year}年`;
+  return item.airTime ? `首播 ${date} · ${item.airTime}` : `首播 ${date}`;
 }

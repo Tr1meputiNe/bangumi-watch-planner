@@ -14,6 +14,8 @@ import type {
 } from '../../src/server/types.js';
 import { createRepository, type Repository } from '../../src/server/db.js';
 import { BangumiApiError } from '../../src/server/bangumi-client.js';
+import { serializeBroadcastCatalog } from '../../src/server/broadcast-catalog-cache.js';
+import { parseYucUpcomingSeason } from '../../src/server/broadcast-schedule.js';
 
 describe('dashboard service', () => {
   it('checks the session before a shared sync starts fetching remote data', async () => {
@@ -280,7 +282,7 @@ describe('dashboard service', () => {
 
   it('marks every unwatched main episode through the selected episode', async () => {
     const markEpisodesWatched = vi.fn(async () => undefined);
-    const markEpisodeWatched = vi.fn(async () => undefined);
+    const setEpisodeProgress = vi.fn(async () => undefined);
     const service = createDashboardService({
       auth: authStatus(),
       client: client({ markEpisodesWatched }),
@@ -294,22 +296,19 @@ describe('dashboard service', () => {
           episode({ id: 14, sort: 4, ep: 4, collectionType: 0 }),
           episode({ id: 15, sort: 1, ep: null, episodeType: 1, collectionType: 0 })
         ],
-        markEpisodeWatched
+        setEpisodeProgress
       })
     });
 
     expect(await service.markSubjectEpisodesWatchedThrough(1, 13)).toEqual([11, 12, 13]);
 
     expect(markEpisodesWatched).toHaveBeenCalledWith(1, [11, 12, 13]);
-    expect(markEpisodeWatched).toHaveBeenCalledTimes(3);
-    expect(markEpisodeWatched).toHaveBeenNthCalledWith(1, 11);
-    expect(markEpisodeWatched).toHaveBeenNthCalledWith(2, 12);
-    expect(markEpisodeWatched).toHaveBeenNthCalledWith(3, 13);
+    expect(setEpisodeProgress).toHaveBeenCalledExactlyOnceWith(1, [11, 12, 13].map(id => ({ id, collectionType: 2 })));
   });
 
   it('validates the whole undo before updating watched main episodes only', async () => {
     const markEpisodesUnwatched = vi.fn();
-    const markEpisodeUnwatched = vi.fn();
+    const setEpisodeProgress = vi.fn();
     const service = createDashboardService({
       auth: authStatus(),
       client: client({ markEpisodesUnwatched }),
@@ -318,35 +317,54 @@ describe('dashboard service', () => {
           episode({ id: 11, collectionType: 2 }), episode({ id: 12, collectionType: 0 }),
           episode({ id: 13, episodeType: 1, collectionType: 2 }), episode({ id: 14, subjectId: 2, collectionType: 2 })
         ],
-        markEpisodeUnwatched
+        setEpisodeProgress
       })
     });
     for (const id of [13, 14, 999]) {
       await expect(service.markSubjectEpisodesUnwatched(1, [11, id])).rejects.toMatchObject({ statusCode: 400 });
     }
     expect(markEpisodesUnwatched).not.toHaveBeenCalled();
-    expect(markEpisodeUnwatched).not.toHaveBeenCalled();
+    expect(setEpisodeProgress).not.toHaveBeenCalled();
     await service.markSubjectEpisodesUnwatched(1, [11, 12, 11]);
     expect(markEpisodesUnwatched).toHaveBeenCalledExactlyOnceWith(1, [11]);
-    expect(markEpisodeUnwatched).toHaveBeenCalledExactlyOnceWith(11);
+    expect(setEpisodeProgress).toHaveBeenCalledExactlyOnceWith(1, [{ id: 11, collectionType: 0 }]);
   });
 
   it('marks a watched episode unwatched', async () => {
     const markEpisodesUnwatched = vi.fn(async () => undefined);
-    const markEpisodeUnwatched = vi.fn(async () => undefined);
+    const setEpisodeProgress = vi.fn(async () => undefined);
     const service = createDashboardService({
       auth: authStatus(),
       client: client({ markEpisodesUnwatched }),
       repository: repository({
         getEpisode: async () => episode({ id: 13, subjectId: 1, collectionType: 2 }),
-        markEpisodeUnwatched
+        setEpisodeProgress
       })
     });
 
     await service.markEpisodeUnwatched(13);
 
     expect(markEpisodesUnwatched).toHaveBeenCalledWith(1, [13]);
-    expect(markEpisodeUnwatched).toHaveBeenCalledWith(13);
+    expect(setEpisodeProgress).toHaveBeenCalledWith(1, [{ id: 13, collectionType: 0 }]);
+  });
+
+  it('ignores a repeated undo and returns 404 for progress edits on a missing episode', async () => {
+    const api = client();
+    const setEpisodeProgress = vi.fn();
+    const service = createDashboardService({
+      auth: authStatus(), client: api,
+      repository: repository({
+        getEpisode: async id => id === 13 ? episode({ id, collectionType: 0, snoozedUntil: '2026-07-20' }) : null,
+        getSubject: async () => subject({ collectionType: 2 }),
+        setEpisodeProgress
+      })
+    });
+    await service.markEpisodeUnwatched(13);
+    expect(api.markEpisodesUnwatched).not.toHaveBeenCalled();
+    expect(api.setSubjectCollectionType).not.toHaveBeenCalled();
+    expect(setEpisodeProgress).not.toHaveBeenCalled();
+    await expect(service.markEpisodeWatched(99)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(service.markEpisodeUnwatched(99)).rejects.toMatchObject({ statusCode: 404 });
   });
 
   it('starts adding a subject to watching in the background and reports its sync', async () => {
@@ -440,11 +458,11 @@ describe('dashboard service', () => {
     const repo = repository();
     const pageRow = (id: number, type: number) => ({ subject_id: id, type, ep_status: 12, subject: { id, name: '同名作品' } });
     const rows = [701, 702, 703].map(id => ({ id, name: '同名作品', nameCn: '', airDate: '', eps: 12, image: null, url: '' }));
-    const getAnimeCollections = vi.fn<BangumiClient['getAnimeCollections']>(async (username, type, _limit, offset) => {
+    const getAnimeCollections = vi.fn<BangumiClient['getAnimeCollections']>(async (username, type, limit, offset) => {
       if (username !== 'sai') return { total: 0, data: [] };
       if (type === 5) return { total: 1, data: [pageRow(702, 5)] };
       const all = [...Array.from({ length: 100 }, (_, i) => pageRow(i + 1, 2)), pageRow(701, 2)];
-      return { total: all.length, data: all.slice(offset, offset + 100) };
+      return { total: all.length, data: all.slice(offset, offset + limit) };
     });
     const service = createDashboardService({ auth, client: client({ getAnimeCollections, searchAnimeSubjects: async () => rows }), repository: repo });
     const [first, second] = await Promise.all([service.searchAnimeSubjects('同名'), service.searchAnimeSubjects('另一关键词')]);
@@ -455,10 +473,89 @@ describe('dashboard service', () => {
     ]);
     expect(second).toEqual(first);
     await service.searchAnimeSubjects('同名');
-    expect(getAnimeCollections).toHaveBeenCalledTimes(3);
+    expect(getAnimeCollections).toHaveBeenCalledTimes(4);
+    expect(getAnimeCollections).toHaveBeenCalledWith('sai', 2, 50, 50);
+    expect(getAnimeCollections).toHaveBeenCalledWith('sai', 2, 50, 100);
+    expect(getAnimeCollections).toHaveBeenCalledWith('sai', 5, 50, 0);
     expect(await repo.getSubject(701)).toBeNull();
     auth.getAuthStatus.mockResolvedValue({ authenticated: true, username: 'other', nickname: 'Other', lastSyncAt: null });
     expect((await service.searchAnimeSubjects('同名'))[0]).toMatchObject({ collectionType: null, watchAction: 'add' });
+  });
+
+  it('checks both the search date and the local date before offering to start a wish', async () => {
+    const repo = repository();
+    const wish = subject({ collectionType: 1, plannerMode: null, epStatus: 0, airYear: null });
+    await repo.upsertSubject({ ...wish, id: 1, airDate: null });
+    await repo.upsertSubject({ ...wish, id: 2, airDate: '2024-10-01' });
+    await repo.upsertSubject({ ...wish, id: 3, airDate: '2026-10-08' });
+    const bgm = client({ searchAnimeSubjects: async () => [
+      { ...wish, id: 1, airDate: '2026-10-03' },
+      { ...wish, id: 2, airDate: '2026-10-04' },
+      { ...wish, id: 3, airDate: '2024-10-01' },
+      { ...wish, id: 4, airDate: '2027-01' }
+    ] });
+    const service = createDashboardService({ auth: authStatus(), repository: repo, client: bgm, clock: fixedClock });
+    const results = await service.searchAnimeSubjects('新作');
+    expect(results.map(result => result.airDate)).toEqual(['2026-10-03', '2026-10-04', '2026-10-08', '2027-01']);
+    for (const result of results) expect(result).toMatchObject({ watchAction: null, watchActionLabel: '尚未播出' });
+    expect((await service.getWishlist('', null)).items.every(item => item.isUpcoming)).toBe(true);
+    await expect(service.startSubject(1)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(service.addSubjectToWatching(4)).rejects.toMatchObject({ statusCode: 400 });
+    expect(bgm.setSubjectCollectionType).not.toHaveBeenCalled();
+    expect(bgm.addSubjectToWatching).not.toHaveBeenCalled();
+  });
+
+  it('keeps undated reservations out of backlog and makes no age claim for unknown dates', async () => {
+    const repo = repository();
+    const wish = subject({ collectionType: 1, plannerMode: null, epStatus: 0, airYear: null, airDate: null });
+    const dates = ['', '', '2026-10', '2027', '2026-02-30', '2023-01-01'];
+    const rows = dates.map((date, index) => ({ ...wish, id: index + 1, airDate: date }));
+    for (const row of rows) await repo.upsertSubject(row);
+    await repo.setSetting('auto_watch_queue', JSON.stringify([{ subjectId: 1, seasonKey: '2026Q4' }]));
+    const bgm = client({ searchAnimeSubjects: async () => rows });
+    const service = createDashboardService({ auth: authStatus(), repository: repo, client: bgm, clock: fixedClock });
+    const wishes = (await service.getWishlist('', null)).items.sort((a, b) => a.id - b.id);
+    expect(wishes.map(row => row.isUpcoming)).toEqual([true, false, true, true, false, false]);
+    expect(wishes.filter(row => row.premiereUnknown).map(row => row.id)).toEqual([2, 5]);
+    expect((await service.searchAnimeSubjects('测试')).map(item => item.watchActionLabel))
+      .toEqual(['尚未播出', '加入在看', '尚未播出', '尚未播出', '加入在看', '加入补番']);
+    await expect(service.startSubject(1)).rejects.toMatchObject({ statusCode: 400 });
+    expect(bgm.setSubjectCollectionType).not.toHaveBeenCalled();
+  });
+
+  it('uses a known clock from Bangumi Data when the collection supplies the date', async () => {
+    const repo = repository();
+    const catalog = seasonCatalog('2026Q3');
+    catalog.schedules.set(501, { airDate: '', airTime: '22:05', dayOffset: 0, source: 'Bangumi Data' });
+    await repo.setSetting('broadcast_catalog_snapshot_v1', serializeBroadcastCatalog(catalog));
+    await repo.upsertSubject(subject({ id: 501, collectionType: 1, airDate: '2026-07-19' }));
+    const service = createDashboardService({ auth: authStatus(), repository: repo, client: client(), clock: fixedClock });
+    expect((await service.getWishlist('', null)).items[0]).toMatchObject({ isUpcoming: true, airTime: '22:05' });
+  });
+
+  it('waits for the known Shanghai premiere minute without opening the seasonal page and then refreshes', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date('2026-07-19T12:59:30Z'));
+    const repo = repository();
+    const wish = subject({ collectionType: 1, plannerMode: null, epStatus: 0, airYear: 2026, airDate: '2026-07-19' });
+    await repo.upsertSubject(wish);
+    const catalog = seasonCatalog('2026Q3', 1);
+    catalog.schedules.set(1, { airDate: '2026-07-19', airTime: '21:00', dayOffset: 0, source: 'Yuc Wiki' });
+    await repo.setSetting('broadcast_catalog_snapshot_v1', serializeBroadcastCatalog(catalog));
+    const bgm = client({ searchAnimeSubjects: async () => [{ ...wish, airDate: '2026-07-19' }] });
+    const service = createDashboardService({ auth: authStatus(), repository: repo, client: bgm,
+      syncCollections: async () => ({ subjectsSynced: 0, episodesSynced: 0, changedSubjectIds: [] }) });
+    expect((await service.getWishlist('', null)).items[0].isUpcoming).toBe(true);
+    expect((await service.searchAnimeSubjects('测试'))[0].watchActionLabel).toBe('尚未播出');
+    await expect(service.startSubject(1)).rejects.toMatchObject({ statusCode: 400 });
+    const events = vi.fn();
+    onTestFinished(service.subscribe(events));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(events).toHaveBeenCalledWith({ type: 'data', subjectIds: [], scopes: ['wishlist', 'search'] });
+    expect((await service.getWishlist('', null)).items[0].isUpcoming).toBe(false);
+    expect((await service.searchAnimeSubjects('测试'))[0].watchActionLabel).toBe('开始追番');
+    expect(bgm.getBroadcastCatalog).not.toHaveBeenCalled();
   });
 
   it('preserves queued edits and retries an unavailable history without offering duplicate adds', async () => {
@@ -547,6 +644,110 @@ describe('dashboard service', () => {
       }
       return { service, repo, bgm, catalog, restart, input, getAnimeSubject };
     }
+
+    it('retains the verified Bangumi premiere across restarts, then prefers an explicit Yuc date', async () => {
+      const { service, getAnimeSubject, input, restart, catalog, repo } = fixture();
+      await repo.upsertSubject(subject({ id: 601, collectionType: 1, airDate: '2024-10-01', airYear: 2024 }));
+      getAnimeSubject.mockResolvedValueOnce({ ...subject({ id: 601 }), airDate: '2026-10-05' });
+      await service.saveSeasonMatch(await input('第一部', 601));
+      const after = restart();
+      const card = async () => (await after.getUpcomingSeason()).items.find(row => row.id === 601);
+      expect(await card()).toMatchObject({ normalPremiereDate: '2026-10-05', airWeekday: 1, airTime: '' });
+      expect((await after.getWishlist('', 2026)).items).toMatchObject([{ id: 601, airDate: '2026-10-05', airYear: 2026, isUpcoming: true }]);
+      expect((await after.getWishlist('', 2024)).items).toEqual([]);
+      expect(catalog.previews[0].normalPremiereDate).toBe('');
+      Object.assign(catalog.previews[0], { normalPremiereDate: '2026-10-06', airWeekday: 2, airTime: '01:30' });
+      expect(await card()).toMatchObject({ normalPremiereDate: '2026-10-06', airWeekday: 2, airTime: '01:30' });
+      expect(getAnimeSubject).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a confirmed premiere in tracking on release day, even without an automatic reservation', async () => {
+      const { service, getAnimeSubject, input, repo, bgm } = fixture();
+      const wish = subject({ id: 601, collectionType: 1, plannerMode: null, airYear: null, epStatus: 0 });
+      await repo.upsertSubject(wish);
+      bgm.searchAnimeSubjects = async () => [{ ...wish, airDate: '' }];
+      getAnimeSubject.mockResolvedValueOnce({ ...wish, airDate: '2026-09-28' });
+      await service.saveSeasonMatch(await input('第一部', 601));
+      const after = createDashboardService({ auth: authStatus(), repository: repo, client: bgm,
+        clock: () => new Date('2026-09-28T00:00:00+08:00') });
+      expect((await after.getWishlist('', null)).items[0]).toMatchObject({ isUpcoming: false, isCurrentSeason: true });
+      expect((await after.searchAnimeSubjects('测试'))[0].watchActionLabel).toBe('开始追番');
+      expect(bgm.setSubjectCollectionType).not.toHaveBeenCalled();
+    });
+
+    it('recovers an older ID-only match without requiring the user to match it again', async () => {
+      const { service, repo, input, getAnimeSubject } = fixture();
+      const { matchKey } = await input('第一部', 601);
+      await repo.setSetting('season_matches_v1_2026Q4', JSON.stringify({ [matchKey]: 601 }));
+      getAnimeSubject.mockResolvedValue({ ...subject({ id: 601 }), airDate: '2026-10-07' });
+      const pages = await Promise.all([service.getUpcomingSeason(), service.getUpcomingSeason()]);
+      for (const page of pages) expect(page.items.find(row => row.id === 601)).toMatchObject({
+        normalPremiereDate: '2026-10-07', airWeekday: 3, manualMatch: true
+      });
+      expect(getAnimeSubject).toHaveBeenCalledTimes(1);
+    });
+
+    it('never borrows another ID’s premiere or clock when the index catches up to a manual binding', async () => {
+      const { service, getAnimeSubject, bgm, input } = fixture();
+      getAnimeSubject.mockResolvedValueOnce({ ...subject({ id: 601 }), airDate: '2026-10-07' });
+      await service.saveSeasonMatch(await input('第一部', 601));
+      const html = '<div style="float:left"><div class="future_div"><p class="future_date">2026秋</p></div><div><table class="future_table"><tr><td class="future_title_">第一部</td></tr></table></div></div>';
+      bgm.getUpcomingSeasonCatalog = async key => parseYucUpcomingSeason(html, key, { items: [
+        { title: '第一部', sites: [{ site: 'bangumi', id: '602' }], begin: '2026-10-09T10:30:00Z' }
+      ] });
+      expect((await service.getUpcomingSeason()).items[0]).toMatchObject({
+        id: 601, normalPremiereDate: '2026-10-07', airWeekday: 3, airTime: ''
+      });
+    });
+
+    it('rechecks undated bindings after the cache expires and uses the saved day during outages', async () => {
+      const { service, getAnimeSubject, input, repo, bgm } = fixture();
+      await service.saveSeasonMatch(await input('第一部', 601));
+      let now = fixedClock().getTime() + 7 * 60 * 60_000;
+      const later = createDashboardService({ auth: authStatus(), repository: repo, client: bgm, clock: () => new Date(now) });
+      getAnimeSubject.mockResolvedValueOnce({ ...subject({ id: 601 }), airDate: '2026-11-03' });
+      const date = async () => (await later.getUpcomingSeason()).items.find(row => row.id === 601)?.normalPremiereDate;
+      expect(await date()).toBe('2026-11-03');
+      now += 7 * 60 * 60_000;
+      getAnimeSubject.mockRejectedValueOnce(new Error('offline'));
+      expect(await date()).toBe('2026-11-03');
+      expect(await date()).toBe('2026-11-03');
+      expect(getAnimeSubject).toHaveBeenCalledTimes(3);
+    });
+
+    it('uses known future season bindings for undated wishes and removes the hint on unbind', async () => {
+      const { service, repo, bgm, input, restart } = fixture();
+      const wish = subject({ id: 601, collectionType: 1, plannerMode: null, airYear: null, epStatus: 0 });
+      await repo.upsertSubject(wish);
+      const match = await input('第一部', 601);
+      await service.saveSeasonMatch(match);
+      const after = restart();
+      bgm.searchAnimeSubjects = async () => [{ ...wish, airDate: '' }];
+      expect((await after.getWishlist('', null)).items[0]).toMatchObject({
+        isUpcoming: true, premiereSeason: '2026Q4', airDate: '', airYear: 2026
+      });
+      expect((await after.searchAnimeSubjects('测试'))[0]).toMatchObject({ watchAction: null, watchActionLabel: '尚未播出' });
+      await expect(after.startSubject(601)).rejects.toMatchObject({ statusCode: 400 });
+      await after.saveSeasonMatch({ ...match, previousSubjectId: 601, subjectId: null });
+      expect((await after.getWishlist('', null)).items[0]).toMatchObject({ isUpcoming: false, premiereUnknown: true });
+    });
+
+    it('does not let malformed optional season hints break the wishlist or search', async () => {
+      const { service, repo, bgm } = fixture();
+      const wish = subject({ collectionType: 1, plannerMode: null, airDate: '2026-11-01' });
+      await repo.upsertSubject(wish);
+      await repo.setSetting('season_matches_v1_2027Q1', 'invalid');
+      bgm.searchAnimeSubjects = async () => [{ ...wish, airDate: '' }];
+      expect((await service.getWishlist('', null)).items[0].isUpcoming).toBe(true);
+      expect((await service.searchAnimeSubjects('测试'))[0].watchActionLabel).toBe('尚未播出');
+    });
+
+    it('uses a local collection date when the matched card has no normal premiere', async () => {
+      const { service, repo } = fixture();
+      await repo.upsertSubject(subject({ id: 501, collectionType: 1, airDate: '2026-10-04' }));
+      expect((await service.getUpcomingSeason()).items.find(row => row.id === 501))
+        .toMatchObject({ normalPremiereDate: '2026-10-04', airWeekday: 7, airTime: '' });
+    });
 
     it('persists across refresh, reordering and restarts without altering the remote catalog, collections or queue', async () => {
       const { service, repo, bgm, catalog, restart, input, getAnimeSubject } = fixture();
@@ -798,6 +999,54 @@ describe('dashboard service', () => {
     expect(result.items[1]).toMatchObject({ normalPremiereDate: '2026-10-06', airTime: '00:30', airWeekday: 2 });
   });
 
+  it('does not offer or enqueue a second add while a new title has no local row yet', async () => {
+    const repo = createRepository(':memory:');
+    onTestFinished(() => repo.close());
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const api = client({
+      getUpcomingSeasonCatalog: async () => upcomingCatalog(),
+      searchAnimeSubjects: async () => [{ id: 501, name: '新番', nameCn: '', airDate: '', eps: 12, image: null, url: '' }],
+      addSubjectToWatching: vi.fn(() => gate)
+    });
+    const service = createDashboardService({ auth: authStatus(), client: api, repository: repo,
+      clock: () => new Date('2026-08-31T12:00:00+08:00') });
+    await service.addSubjectToWatching(501);
+    try {
+      expect((await service.searchAnimeSubjects('新番'))[0]).toMatchObject({
+        watchAction: null, wishlistAction: null, watchActionLabel: '等待同步'
+      });
+      expect((await service.getUpcomingSeason()).items.find(item => item.id === 501))
+        .toMatchObject({ action: null, actionLabel: '等待同步' });
+      await expect(service.addSubjectToWishlist(501)).rejects.toMatchObject({ statusCode: 409 });
+      expect(await repo.countPendingOperations()).toBe(1);
+    } finally {
+      release();
+      await vi.waitFor(() => expect(service.getSyncStatus().state).toBe('idle'));
+    }
+    expect(api.addSubjectToWishlist).not.toHaveBeenCalled();
+  });
+
+  it('schedules a new next-quarter title only after Bangumi accepts its wishlist write', async () => {
+    const repo = createRepository(':memory:');
+    onTestFinished(() => repo.close());
+    const api = client({
+      getUpcomingSeasonCatalog: async () => upcomingCatalog(),
+      addSubjectToWishlist: vi.fn().mockRejectedValueOnce(new BangumiApiError('denied', 403)).mockResolvedValue(undefined)
+    });
+    const service = createDashboardService({ auth: authStatus(), client: api, repository: repo,
+      clock: () => new Date('2026-08-31T12:00:00+08:00') });
+    await service.addUpcomingToWishlist(501);
+    await vi.waitFor(async () => expect(await repo.listFailedOperations()).toHaveLength(1));
+    expect((await service.getUpcomingSeason()).items.find(item => item.id === 501))
+      .toMatchObject({ action: 'add', autoWatch: false });
+    await service.retryOperation((await repo.listFailedOperations())[0].id);
+    await vi.waitFor(async () => expect(await repo.countPendingOperations()).toBe(0));
+    await vi.waitFor(() => expect(service.getSyncStatus().state).toBe('idle'));
+    expect(api.addSubjectToWishlist).toHaveBeenCalledTimes(2);
+    expect(JSON.parse((await repo.getSetting('auto_watch_queue'))!)).toEqual([{ subjectId: 501, seasonKey: '2026Q4' }]);
+  });
+
   it('adds a next-quarter title to the wishlist and queues its automatic start', async () => {
     const addSubjectToWishlist = vi.fn(async () => undefined);
     const setSetting = vi.fn(async () => undefined);
@@ -923,6 +1172,50 @@ describe('dashboard service', () => {
         localDateShiftDays: 1
       })
     ]);
+  });
+
+  it('shows timed broadcasts only from the Shanghai air minute, keeping date-only entries and previous days', async () => {
+    const db = repository();
+    await db.upsertSubject(subject({ plannerMode: 'seasonal', eps: 5 }));
+    await db.replaceSubjectEpisodes(1, [
+      episode({ id: 1, airdate: '2026-07-18', airTime: '23:59' }),
+      episode({ id: 2, airdate: '2026-07-19', airTime: '12:00' }),
+      episode({ id: 3, airdate: '2026-07-19', airTime: '12:01' }),
+      episode({ id: 4, airdate: '2026-07-19', airTime: '' }),
+      episode({ id: 5, airdate: '2026-07-20', airTime: '00:00' })
+    ]);
+    const service = createDashboardService({ auth: authStatus(), client: client(), repository: db, clock: fixedClock });
+    expect((await service.getDashboard()).pendingEpisodes.map(ep => ep.id)).toEqual([1, 2, 4]);
+    await expect(service.snoozeEpisodeUntilTomorrow(3)).rejects.toMatchObject({ statusCode: 400 });
+    expect((await db.getEpisode(3))?.snoozedUntil).toBeNull();
+  });
+
+  it('refreshes open dashboards when a broadcast or snooze becomes due without a collection change', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date('2026-12-31T15:58:30Z'));
+    const db = repository();
+    await db.upsertSubject(subject({ plannerMode: 'seasonal' }));
+    await db.replaceSubjectEpisodes(1, [
+      episode({ id: 1, airdate: '2026-12-31', airTime: '23:59' }),
+      episode({ id: 2, airdate: '2026-12-30', airTime: '22:00', snoozedUntil: '2027-01-01' })
+    ]);
+    const service = createDashboardService({ auth: authStatus(), client: client(), repository: db,
+      syncCollections: async () => ({ subjectsSynced: 0, episodesSynced: 0, changedSubjectIds: [] }) });
+    const events = vi.fn();
+    await service.getDashboard();
+    const disconnect = service.subscribe(events);
+    onTestFinished(disconnect);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(events).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(events).toHaveBeenCalledWith({ type: 'data', subjectIds: [], scopes: ['dashboard'] });
+    expect((await service.getDashboard()).pendingEpisodes.map(ep => ep.id)).toEqual([1]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(events).toHaveBeenCalledTimes(2);
+    expect((await service.getDashboard()).pendingEpisodes.map(ep => ep.id)).toEqual([2, 1]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(events).toHaveBeenCalledTimes(2);
   });
 
   it('snoozes a seasonal reminder until the next Shanghai date', async () => {
@@ -1360,7 +1653,7 @@ describe('dashboard service', () => {
   it('marks the final main episode before completing the subject without scheduling', async () => {
     const events: string[] = [];
     const markEpisodesWatched = vi.fn(async () => { events.push('remote episode'); });
-    const markEpisodeWatched = vi.fn(async () => { events.push('local episode'); });
+    const setEpisodeProgress = vi.fn(async () => { events.push('local episode'); });
     const setSubjectCollectionType = vi.fn(async () => { events.push('remote subject'); });
     const setSubjectState = vi.fn(async () => { events.push('local subject'); });
     const rebuildPlan = vi.fn(async () => { events.push('replan'); });
@@ -1374,7 +1667,7 @@ describe('dashboard service', () => {
           episode({ id: 11, collectionType: 2 }),
           episode({ id: 12, sort: 2, ep: 2, collectionType: 2 })
         ]),
-        markEpisodeWatched,
+        setEpisodeProgress,
         setSubjectState
       }),
       rebuildPlan,
@@ -1402,7 +1695,7 @@ describe('dashboard service', () => {
       repository: repository({
         getEpisode: vi.fn(async () => episode()),
         listBacklogTasks: vi.fn(async () => [backlogTask()]),
-        markEpisodeWatched: vi.fn(async () => undefined),
+        setEpisodeProgress: vi.fn(async () => undefined),
         deleteBacklogTask
       }),
       rebuildPlan,
@@ -1429,7 +1722,7 @@ describe('dashboard service', () => {
         getEpisode: vi.fn(async () => episode({ id: 12, sort: 2, ep: 2 })),
         getSubject: vi.fn(async () => storedSubject),
         listEpisodes: vi.fn(async () => episodes),
-        markEpisodeWatched: vi.fn(async () => undefined)
+        setEpisodeProgress: vi.fn(async () => undefined)
       }),
       rebuildPlan,
       clock: fixedClock
@@ -1442,19 +1735,19 @@ describe('dashboard service', () => {
   });
 
   it('does not change SQLite when the episode write fails remotely', async () => {
-    const markEpisodeWatched = vi.fn(async () => undefined);
+    const setEpisodeProgress = vi.fn(async () => undefined);
     const rebuildPlan = vi.fn(async () => undefined);
     const service = createDashboardService({
       auth: authStatus(),
       client: client({ markEpisodesWatched: vi.fn(async () => { throw new Error('remote failed'); }) }),
-      repository: repository({ getEpisode: vi.fn(async () => episode()), markEpisodeWatched }),
+      repository: repository({ getEpisode: vi.fn(async () => episode()), setEpisodeProgress }),
       rebuildPlan,
       clock: fixedClock
     });
 
     await expect(service.markEpisodeWatched(11)).rejects.toThrow('remote failed');
 
-    expect(markEpisodeWatched).not.toHaveBeenCalled();
+    expect(setEpisodeProgress).not.toHaveBeenCalled();
     expect(rebuildPlan).not.toHaveBeenCalled();
   });
 
@@ -1473,7 +1766,7 @@ describe('dashboard service', () => {
           episode({ id: 11, collectionType: 2 }),
           episode({ id: 12, sort: 2, ep: 2, collectionType: 2 })
         ]),
-        markEpisodeWatched: vi.fn(async () => undefined),
+        setEpisodeProgress: vi.fn(async () => undefined),
         setSubjectState
       }),
       rebuildPlan,
@@ -1500,7 +1793,7 @@ describe('dashboard service', () => {
       repository: repository({
         getEpisode: vi.fn(async () => episode({ collectionType: 2 })),
         getSubject: vi.fn(async () => subject({ collectionType: 2, plannerMode: 'backlog', completedAt: '2026-07-18' })),
-        markEpisodeUnwatched: vi.fn(async () => { events.push('local episode'); }),
+        setEpisodeProgress: vi.fn(async () => { events.push('local episode'); }),
         setSubjectState
       }),
       rebuildPlan,

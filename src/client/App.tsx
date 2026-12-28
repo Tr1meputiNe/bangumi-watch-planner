@@ -9,7 +9,6 @@ import {
   CirclePause,
   HeartPlus,
   LibraryBig,
-  ListVideo,
   Moon,
   MoreHorizontal,
   RadioTower,
@@ -79,7 +78,8 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const searchDialog = useRef<HTMLDialogElement>(null);
   const searchButton = useRef<HTMLButtonElement>(null);
-  const connectionPanel = useRef<HTMLElement>(null);
+  const accountButton = useRef<HTMLButtonElement>(null);
+  const connectionClose = useRef<HTMLButtonElement>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingAuthAction | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
@@ -142,13 +142,20 @@ export default function App() {
   }, [searchOpen]);
 
   function closeSearch() {
+    // The rest of the page cannot receive focus while a native modal is open.
+    searchDialog.current?.close?.();
     setSearchOpen(false);
     searchButton.current?.focus();
   }
 
   useEffect(() => {
-    if (connectionOpen) connectionPanel.current?.scrollIntoView?.({ block: 'nearest' });
+    if (connectionOpen) connectionClose.current?.focus();
   }, [connectionOpen]);
+
+  function closeConnection() {
+    setConnectionOpen(false);
+    accountButton.current?.focus();
+  }
 
   useEffect(() => {
     activeViewRef.current = activeView;
@@ -193,13 +200,19 @@ export default function App() {
       const auth = await getAuthStatus();
       if (version !== loadVersions.current.auth) return;
       if (!auth.authenticated) {
-        commitWithMotion(() => setState({ auth, dashboard: null, error: null }));
+        commitWithMotion(() => {
+          if (version === loadVersions.current.auth) setState({ auth, dashboard: null, error: null });
+        });
         return;
       }
       const dashboardVersion = ++loadVersions.current.dashboard;
       const dashboard = await getDashboard();
       if (version !== loadVersions.current.auth || dashboardVersion !== loadVersions.current.dashboard) return;
-      commitWithMotion(() => setState({ auth, dashboard, error: null }));
+      commitWithMotion(() => {
+        if (version === loadVersions.current.auth && dashboardVersion === loadVersions.current.dashboard) {
+          setState({ auth, dashboard, error: null });
+        }
+      });
     } catch (error) {
       if (version === loadVersions.current.auth) showError(error instanceof Error ? error.message : String(error));
     }
@@ -210,7 +223,9 @@ export default function App() {
     try {
       const dashboard = await getDashboard();
       if (version !== loadVersions.current.dashboard) return;
-      commitWithMotion(() => setState((current) => ({ ...current, dashboard, error: null })));
+      commitWithMotion(() => {
+        if (version === loadVersions.current.dashboard) setState((current) => ({ ...current, dashboard, error: null }));
+      });
     } catch (error) {
       if (version === loadVersions.current.dashboard) showError(error instanceof Error ? error.message : String(error));
     }
@@ -254,6 +269,10 @@ export default function App() {
 
   const animeSearch = useAnimeSearch(acceptSyncStarted, refreshBacklogAndDashboard, showError);
   const refreshAnimeSearch = animeSearch.refresh;
+
+  useEffect(() => {
+    if (searchOpen && activeViewRef.current !== 'backlog') void refreshAnimeSearch();
+  }, [searchOpen, refreshAnimeSearch]);
 
   const refreshSyncStatus = useCallback(() => {
     const requestVersion = ++syncRequestVersion.current;
@@ -306,6 +325,9 @@ export default function App() {
 
     function refreshView(event: DashboardEvent) {
       const view = activeViewRef.current;
+      if ((view === 'backlog' || searchDialog.current) && (!event.scopes || event.scopes.includes('search'))) {
+        void refreshAnimeSearch();
+      }
       if ((event.syncStatus || !event.scopes) && view === 'calendar') void loadDashboardOnly();
       if (event.scopes?.length && !eventMatchesView(event, view)) return;
       setSubjectRefreshVersion((version) => version + 1);
@@ -319,8 +341,8 @@ export default function App() {
         return;
       }
       if (view === 'today' || view === 'backlog') {
-        void refreshBacklogAndDashboard();
-        if (view === 'backlog') void refreshAnimeSearch();
+        if (event.scopes?.length && !event.scopes.includes('backlog')) void loadDashboardOnly();
+        else void refreshBacklogAndDashboard();
       } else if (view === 'held') {
         void refreshHeldAndPlanning();
       } else {
@@ -396,7 +418,7 @@ export default function App() {
             await load();
             if (view === 'calendar') await loadCalendar();
           }
-          if (view === 'backlog') await refreshAnimeSearch();
+          if (view === 'backlog' || searchDialog.current) await refreshAnimeSearch();
           if (syncRequestVersion.current !== requestVersion) return;
           setSyncFailure(syncError);
           setDismissedLastError(null);
@@ -427,7 +449,7 @@ export default function App() {
     if (isPending) return;
     await runAction('token', async () => {
       await savePersonalAccessToken(accessToken);
-      setConnectionOpen(false);
+      closeConnection();
     });
   }
 
@@ -511,9 +533,8 @@ export default function App() {
     <MediaProvider onWatched={refreshAfterWatching}>
     <main className="app-shell hallmark-workbench layout-refresh">
       <header className="topbar">
-        <button type="button" className="brand-lockup" aria-label="Bangumi Watch Planner 首页" onClick={() => selectView('today')}>
-          <span className="brand-mark" aria-hidden="true"><ListVideo /></span>
-          <strong>Bangumi <span>Watch Planner</span></strong>
+        <button type="button" className="brand-lockup" aria-label="返回今日" onClick={() => selectView('today')}>
+          <img className="brand-mark" src="/planner.svg" alt="" width="44" height="44" />
         </button>
         <div className="topbar-actions">
           <button ref={searchButton} type="button" className="search-trigger" aria-label="搜索番剧" aria-keyshortcuts="/" aria-haspopup="dialog" onClick={() => setSearchOpen(true)}>
@@ -527,7 +548,7 @@ export default function App() {
             aria-busy={isSyncing || syncStarting} aria-label={syncLabel} title={`${syncLabel} · 上次同步 ${syncTime}`}>
             {!isSyncing && !syncStarting && <RefreshCw size={16} aria-hidden="true" />}<span>{syncLabel}</span>
           </button>
-          <button className="account-connection" type="button" aria-label="Bangumi 连接设置" title={accountLabel}
+          <button ref={accountButton} className="account-connection" type="button" aria-label="Bangumi 连接设置" title={accountLabel}
             aria-expanded={connectionOpen} aria-controls="bangumi-connection" onClick={() => setConnectionOpen((open) => !open)}>
             <span>{Array.from(accountLabel.trim())[0]?.toUpperCase() || 'B'}</span>
           </button>
@@ -535,7 +556,8 @@ export default function App() {
       </header>
       {searchOpen ? (
         <dialog className="planner-search" ref={searchDialog} aria-label="搜索番剧"
-          onCancel={closeSearch} onClick={(event) => { if (event.target === event.currentTarget) closeSearch(); }}>
+          onCancel={(event) => { event.preventDefault(); closeSearch(); }}
+          onClick={(event) => { if (event.target === event.currentTarget) closeSearch(); }}>
           <div className="planner-search-body">
             <button type="button" aria-label="关闭搜索" className="notice-close" onClick={closeSearch}><X size={18} /></button>
             <AnimeSearchPanel disabled={isPending} model={animeSearch} />
@@ -576,8 +598,9 @@ export default function App() {
           : pendingWrites > 0
           ? <div className="notice" role="status">{pendingWrites} 项操作已保存到本机，等待同步到 Bangumi。无需重复操作。</div>
           : syncNotice ? <div className="notice" role="status">{syncNotice}</div> : null}
-        {connectionOpen ? <section ref={connectionPanel} id="bangumi-connection" className="panel connection-panel" aria-label="Bangumi 连接">
-          <div className="panel-title compact"><h2>Bangumi 连接</h2><button type="button" className="notice-close" aria-label="关闭连接设置" onClick={() => setConnectionOpen(false)}><X size={16} /></button></div>
+        {connectionOpen ? <section id="bangumi-connection" className="panel connection-panel" aria-label="Bangumi 连接"
+          onKeyDown={(event) => { if (event.key === 'Escape') closeConnection(); }}>
+          <div className="panel-title compact"><h2>Bangumi 连接</h2><button ref={connectionClose} type="button" className="notice-close" aria-label="关闭连接设置" onClick={closeConnection}><X size={16} /></button></div>
           <div className="connection-stats">
             <strong>{accountLabel}</strong>
             <span><MotionValue value={subjects.length}>{subjects.length} 部追番</MotionValue></span>

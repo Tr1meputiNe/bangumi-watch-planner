@@ -55,8 +55,14 @@ export function registerMedia(app: FastifyInstance, { media, allowed, authentica
       const { files } = await library.list();
       const first = files.find(file => file.ready && file.id === id);
       if (!first) return reply.code(404).send({ error: '请刷新片库后再试。' });
-      playlist = files.filter(file => file.ready && file.subjectId === first.subjectId)
-        .map(({ id, episode }) => ({ id, episode })).sort((a, b) => a.episode - b.episode);
+      // Keep the requested version and use the library's first ready file for each other episode.
+      const byEpisode = new Map([[first.episodeId, first]]);
+      for (const file of files) {
+        if (file.ready && file.subjectId === first.subjectId && !byEpisode.has(file.episodeId)) {
+          byEpisode.set(file.episodeId, file);
+        }
+      }
+      playlist = [...byEpisode.values()].map(({ id, episode }) => ({ id, episode })).sort((a, b) => a.episode - b.episode);
     }
     const now = Date.now();
     for (const [key, ticket] of tickets) if (ticket.expires <= now) tickets.delete(key);

@@ -113,7 +113,13 @@ export function createOperationQueue({
           continue;
         }
         await repository.rescheduleOperation(operation.id, message, failedAt.toISOString());
-        if (outage) await onDeferred?.(operation, error);
+        if (outage) {
+          try {
+            await onDeferred?.(operation, error);
+          } catch (callbackError) {
+            console.error('Operation deferral callback failed', callbackError);
+          }
+        }
         const backoff = outage
           ? Math.min(300_000, 10_000 * 2 ** Math.min(operation.attempts, 5))
           : 500 * 2 ** Math.min(operation.attempts, 3);

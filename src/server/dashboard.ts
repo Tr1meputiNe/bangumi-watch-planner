@@ -1,10 +1,12 @@
-import { buildReminderCandidates } from './reminders.js';
+import { buildReminderCandidates, buildReminderSchedule } from './reminders.js';
 import { isValidDate, shiftAirDate, todayInShanghai, weekdayFromDate } from '../shared/date.js';
 import { episodeProgress } from '../shared/format.js';
-import { nextSeasonKey, previousSeasonKey, seasonKeyForDate } from './season-window.js';
+import { firstDateOfSeason, nextSeasonKey, previousSeasonKey, seasonKeyForDate } from './season-window.js';
+import { bestPremiere, premiereCheckAt, premiereDate, premiereTime } from './premiere.js';
+import { BROADCAST_CATALOG_SETTING, readBroadcastCatalogSnapshot } from './broadcast-catalog-cache.js';
 import { isEarlyPremiere, queuedSeasons, queueAutoWatchSubject, rebuildBacklogPlan, syncAnimeCollections } from './sync.js';
 import { normalizeTitle } from './broadcast-schedule.js';
-import { createSeasonMatches } from './season-matches.js';
+import { createSeasonMatches, readConfirmedPremieres } from './season-matches.js';
 import { BangumiApiError } from './bangumi-client.js';
 import { getSafeSyncErrorMessage } from './sync-errors.js';
 import { getNetworkFailure, getNetworkFailureMessage } from './network-errors.js';
@@ -33,12 +35,13 @@ import type {
   SyncStatus,
   UpcomingSeasonItem
 } from './types.js';
-import { watchedEpisodeCount, type Repository } from './db.js';
+import { watchedEpisodeCount, type EpisodeProgressUpdate, type Repository } from './db.js';
 
 type OperationPayload = {
   owner?: string | null;
   subjectId: number;
   type?: 2 | 3 | 4 | 5;
+  seasonKey?: string;
   episodeIds?: number[];
   episodesWritten?: boolean;
   completesSubject?: boolean;
@@ -65,7 +68,7 @@ export function createDashboardService({
   syncCollections = syncAnimeCollections
 }: DashboardDeps): DashboardRuntime {
   const readHistory = createCollectionHistory(client);
-  const seasonMatches = createSeasonMatches(repository, client);
+  const seasonMatches = createSeasonMatches(repository, client, clock);
   const getHistory = () => auth.getAuthStatus()
     .then(({ authenticated, username }) => authenticated && username ? readHistory(username) : null)
     .catch(() => null);
@@ -76,6 +79,8 @@ export function createDashboardService({
   let queuedFullSync: Promise<SyncResult> | null = null;
   const subscribers = new Set<(event: DashboardEvent) => void>();
   let onlineSyncTimer: ReturnType<typeof setInterval> | null = null;
+  let nextReminderAt = Infinity;
+  let nextPremiereAt = Infinity;
   let collectionActionQueue: Promise<void> = Promise.resolve();
   let pendingCollectionActions = 0;
   let collectionActionError: string | null = null;
@@ -129,6 +134,15 @@ export function createDashboardService({
   }
 
   function runOnlineSync(): void {
+    // Broadcasts and snoozes can become due even when Bangumi is offline or unchanged.
+    if (subscribers.size && clock().getTime() >= nextReminderAt) {
+      nextReminderAt = Infinity;
+      publish({ type: 'data', subjectIds: [], scopes: ['dashboard'] });
+    }
+    if (subscribers.size && clock().getTime() >= nextPremiereAt) {
+      nextPremiereAt = Infinity;
+      publish({ type: 'data', subjectIds: [], scopes: ['wishlist', 'search'] });
+    }
     void service.syncNow('incremental').catch(() => undefined);
   }
 
@@ -191,6 +205,63 @@ export function createDashboardService({
     return [previousSeasonKey(current), current, next, nextSeasonKey(next)];
   }
 
+  // Reuse recent, ID-checked dates without making network requests when
+  // filtering the wishlist or rechecking the start button.
+  const searches = new Map<number, { date: string; expires: number }>();
+  const seenSeasons = new Map<string, { expires: number; cards: Map<number, SeasonPreview> }>();
+  let savedSchedule: { raw: string; today: string; catalog: ReturnType<typeof readBroadcastCatalogSnapshot> } | undefined;
+
+  async function recentSchedule(today: string) {
+    const raw = await repository.getSetting(BROADCAST_CATALOG_SETTING);
+    if (!raw) return null;
+    if (savedSchedule?.raw !== raw || savedSchedule.today !== today) {
+      savedSchedule = { raw, today, catalog: readBroadcastCatalogSnapshot(raw, today) };
+    }
+    return savedSchedule.catalog;
+  }
+
+  async function premiereContext() {
+    const now = clock();
+    const today = todayInShanghai(now);
+    const seasons = seasonKeys().slice(1);
+    const [queued, confirmed, catalog] = await Promise.all([
+      queuedSeasons(repository), readConfirmedPremieres(repository, seasons), recentSchedule(today)
+    ]);
+    for (const [id, item] of searches) if (item.expires <= now.getTime()) searches.delete(id);
+    for (const [key, item] of seenSeasons) if (item.expires <= now.getTime()) seenSeasons.delete(key);
+    function resolve(id: number, subject: SubjectRow | null, searchDate?: string) {
+      if (searchDate !== undefined) {
+        const date = premiereDate(searchDate);
+        if (date) searches.set(id, { date, expires: now.getTime() + 60 * 60_000 });
+      }
+      const match = confirmed.get(id);
+      const card = seasons.map(key => seenSeasons.get(key)?.cards.get(id)).find(Boolean);
+      const reservation = queued.get(id);
+      const season = reservation || match?.seasonKey || card?.seasonKey || subject?.seasonKey;
+      const schedule = catalog?.schedules.get(id);
+      const airDate = bestPremiere(today, searches.get(id)?.date, subject?.airDate, card?.normalPremiereDate, match?.date, schedule?.airDate)
+        || premiereDate(subject?.airYear?.toString());
+      const airTime = isValidDate(airDate)
+        ? premiereTime(airDate, card?.normalPremiereDate === airDate ? card.airTime : '', schedule) : '';
+      const due = premiereCheckAt(airDate, airTime);
+      const early = isEarlyPremiere(season, airDate, today);
+      const futureSeason = season && season > seasons[0] && !early;
+      const isUpcoming = Boolean((airDate && due > now.getTime()) || futureSeason);
+      if (isUpcoming) {
+        if (due > now.getTime()) nextPremiereAt = Math.min(nextPremiereAt, due);
+        if (futureSeason) nextPremiereAt = Math.min(nextPremiereAt, premiereCheckAt(firstDateOfSeason(season), ''));
+      }
+      const isCurrentSeason = Boolean(subject?.seasonKey || early || catalog?.seasonWindow.activeSubjectIds.has(id)
+        || (season === seasons[0] && isValidDate(airDate)));
+      const premiereUnknown = !isUpcoming && !isCurrentSeason && !subject?.epStatus
+        && (!airDate || (airDate.length < 10 && today.startsWith(airDate)));
+      const premiereSeason = !airDate && season ? season : undefined;
+      const airYear = Number((airDate || premiereSeason || '').slice(0, 4)) || null;
+      return { airDate, airYear, airTime, premiereSeason, isUpcoming, isCurrentSeason, premiereUnknown };
+    }
+    return { resolve, hasExtraDates: Boolean(catalog || searches.size || confirmed.size || seenSeasons.size) };
+  }
+
   async function readUpcomingSeason(offset: SeasonOffset) {
     const seasonKey = seasonKeys()[offset + 1];
     const catalog = await client.getUpcomingSeasonCatalog?.(seasonKey);
@@ -198,17 +269,35 @@ export function createDashboardService({
     const { entries, previews } = await seasonMatches.apply(catalog);
     const history = entries.size || previews.length ? await getHistory() : null;
     const pending = new Set(repository.pendingSubjectIds?.());
-    const queued = await queuedSeasons(repository);
-    const items: UpcomingSeasonItem[] = await Promise.all([...entries.values()].map(async ({ subjectId, ...entry }) => {
+    const today = todayInShanghai(clock());
+    const [queued, saved] = await Promise.all([queuedSeasons(repository), recentSchedule(today)]);
+    let matching = catalog.matching;
+    const matched = await Promise.all([...entries.values()].map(async ({ subjectId, ...entry }) => {
       const subject = await repository.getSubject(subjectId);
+      const schedule = saved?.schedules.get(subjectId);
+      const source = catalog.sourceCards?.get(subjectId) ?? entry;
+      let date = premiereDate(source.normalPremiereDate);
+      if (!isValidDate(date) && entry.manualMatch) {
+        const detail = await seasonMatches.fillDate(subjectId, catalog.stale);
+        if (detail.pending) matching = true;
+        date = detail.date || date;
+      }
+      if (!isValidDate(source.normalPremiereDate)) {
+        const search = searches.get(subjectId);
+        date = bestPremiere(today, date, search && search.expires > clock().getTime() ? search.date : '',
+          subject?.airDate, entry.normalPremiereDate, schedule?.airDate);
+      }
       const archived = pending.has(subjectId) ? undefined : history?.byId.get(subjectId);
       const collectionType = archived ?? subject?.collectionType ?? null;
       const autoWatch = queued.get(subjectId) === seasonKey && (collectionType === null || collectionType === 1);
-      const action = !history && !subject && !autoWatch
-        ? { action: null, label: '收藏状态暂不可用' }
+      const action = !subject && !autoWatch && (!history || pending.has(subjectId))
+        ? { action: null, label: pending.has(subjectId) ? '等待同步' : '收藏状态暂不可用' }
         : upcomingAction(collectionType, autoWatch, offset === 1);
       return {
         ...entry,
+        normalPremiereDate: date,
+        airTime: premiereTime(date, entry.airTime, schedule),
+        airWeekday: weekdayFromDate(date) ?? entry.airWeekday,
         id: subjectId,
         url: `https://bgm.tv/subject/${subjectId}`,
         collectionType,
@@ -217,6 +306,10 @@ export function createDashboardService({
         autoWatch
       };
     }));
+    if (!catalog.stale) {
+      seenSeasons.set(seasonKey, { expires: clock().getTime() + 60 * 60_000, cards: new Map(matched.map(item => [item.id, item])) });
+    }
+    const items: UpcomingSeasonItem[] = matched;
     for (const entry of previews) {
       // An exact archive match can display a status, never enable a collection write.
       const id = history && matchArchivedPreview(entry, history.byPremiere);
@@ -238,7 +331,7 @@ export function createDashboardService({
       || (a.airTime || '99:99').localeCompare(b.airTime || '99:99')
       || a.normalPremiereDate.localeCompare(b.normalPremiereDate)
     );
-    const page = { seasonKey, available: true, items, matching: catalog.matching, stale: catalog.stale, sourceUrl: catalog.sourceUrl };
+    const page = { seasonKey, available: true, items, matching, stale: catalog.stale, sourceUrl: catalog.sourceUrl };
     return { catalog, page };
   }
 
@@ -284,6 +377,16 @@ export function createDashboardService({
     return JSON.stringify({ ...payload, owner });
   }
 
+  function writeProgress(subjectId: number, ids: number[], collectionType: 0 | 2) {
+    return repository.setEpisodeProgress(subjectId, ids.map(id => ({ id, collectionType })));
+  }
+
+  async function requireEpisode(episodeId: number) {
+    const episode = await repository.getEpisode(episodeId);
+    if (!episode) throw Object.assign(new Error(`Episode ${episodeId} was not found`), { statusCode: 404 });
+    return episode;
+  }
+
   async function markEpisodesWatched(subjectId: number, episodeIds: number[], now: Date): Promise<void> {
     const watchedIds = new Set(episodeIds);
     if (operationQueue) {
@@ -302,10 +405,10 @@ export function createDashboardService({
         payload: await queuedPayload({ subjectId, episodeIds, completesSubject, watchedAt: now.toISOString() }),
         rollback: JSON.stringify({
           subject: subject ? subjectState(subject) : null,
-          episodes: changedEpisodes.map((episode) => ({ id: episode.id, collectionType: episode.collectionType }))
+          episodes: changedEpisodes.map(({ id, collectionType, snoozedUntil }) => ({ id, collectionType, snoozedUntil }))
         })
       }, async () => {
-        for (const episodeId of episodeIds) await repository.markEpisodeWatched(episodeId);
+        await writeProgress(subjectId, episodeIds, 2);
         await repository.recordSubjectWatchedAt(subjectId, now.toISOString());
         if (completesSubject && subject) {
           await repository.setSubjectState(subjectId, {
@@ -319,9 +422,7 @@ export function createDashboardService({
       return;
     }
     await client.markEpisodesWatched(subjectId, episodeIds);
-    for (const episodeId of episodeIds) {
-      await repository.markEpisodeWatched(episodeId);
-    }
+    await writeProgress(subjectId, episodeIds, 2);
     await repository.recordSubjectWatchedAt(subjectId, now.toISOString());
     await completeIfEligible(subjectId, now);
   }
@@ -332,7 +433,7 @@ export function createDashboardService({
     const episodeIds = episodes.map(episode => episode.id);
     const reopensSubject = subject?.collectionType === 2;
     const applyLocal = async () => {
-      for (const id of episodeIds) await repository.markEpisodeUnwatched(id);
+      await writeProgress(subjectId, episodeIds, 0);
       if (reopensSubject && subject) {
         if (!operationQueue) await client.setSubjectCollectionType(subjectId, 3);
         await repository.setSubjectState(subjectId, { collectionType: 3, plannerMode: subject.plannerMode, completedAt: null });
@@ -345,7 +446,7 @@ export function createDashboardService({
         payload: await queuedPayload({ subjectId, episodeIds, reopensSubject }),
         rollback: JSON.stringify({
           subject: subject ? subjectState(subject) : null,
-          episodes: episodes.map(({ id, collectionType }) => ({ id, collectionType }))
+          episodes: episodes.map(({ id, collectionType, snoozedUntil }) => ({ id, collectionType, snoozedUntil }))
         })
       }, applyLocal);
       publish({ type: 'data', subjectIds: [subjectId], scopes: ['dashboard', 'backlog'] });
@@ -363,11 +464,15 @@ export function createDashboardService({
   ): Promise<SyncStatus> {
     if (!operationQueue) throw new Error('Durable operation queue is unavailable');
     const { subjectId } = payload;
+    const body = await queuedPayload(payload);
+    if (!subject && repository.pendingSubjectIds().includes(subjectId)) {
+      throw Object.assign(new Error('这部动画正在等待同步，请勿重复添加。'), { statusCode: 409 });
+    }
     syncStatus = runningStatus(1);
     await operationQueue.enqueue({
       resourceKey: `subject:${subjectId}`,
       kind,
-      payload: await queuedPayload(payload),
+      payload: body,
       rollback: JSON.stringify({ subject: subject ? subjectState(subject) : null })
     }, applyLocal);
     publish({ type: 'data', subjectIds: [subjectId], scopes: ['dashboard', 'backlog', 'held', 'wishlist', 'search'] });
@@ -389,69 +494,85 @@ export function createDashboardService({
     }
   }
 
+  async function isCurrentOwner(payload: OperationPayload) {
+    return !payload.owner || payload.owner === await repository.getSetting('username');
+  }
+
+  function accountChanged() {
+    return new BangumiApiError('账号已切换，请切回原账号后重试', 409);
+  }
+
   async function executeOperation(operation: PendingOperation): Promise<void> {
     const payload = JSON.parse(operation.payload) as OperationPayload;
-    if (payload.owner && payload.owner !== await repository.getSetting('username')) {
-      throw new BangumiApiError('账号已切换，请切回原账号后重试', 409);
-    }
+    if (!await isCurrentOwner(payload)) throw accountChanged();
     if (!Number.isSafeInteger(payload.subjectId) || payload.subjectId <= 0) throw new Error('Invalid queued subject id');
     if (operation.kind === 'add_watching') return client.addSubjectToWatching(payload.subjectId);
-    if (operation.kind === 'add_wishlist') return client.addSubjectToWishlist(payload.subjectId);
+    if (operation.kind === 'add_wishlist') {
+      await client.addSubjectToWishlist(payload.subjectId);
+      if (payload.seasonKey && await isCurrentOwner(payload)) {
+        await queueAutoWatchSubject(repository, { subjectId: payload.subjectId, seasonKey: payload.seasonKey });
+      }
+      return;
+    }
     if (operation.kind === 'set_collection' && payload.type) return client.setSubjectCollectionType(payload.subjectId, payload.type);
     if (!Array.isArray(payload.episodeIds) || payload.episodeIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
       throw new Error('Invalid queued episode ids');
     }
     const watched = operation.kind === 'episodes_watched';
     if (!watched && operation.kind !== 'episodes_unwatched') throw new Error(`Unsupported queued operation ${operation.kind}`);
-    const updateSubject = watched ? payload.completesSubject : payload.reopensSubject;
     if (!payload.episodesWritten) {
       if (watched) await client.markEpisodesWatched(payload.subjectId, payload.episodeIds);
       else await client.markEpisodesUnwatched(payload.subjectId, payload.episodeIds);
-      if (!updateSubject) return;
-      await repository.checkpointOperation(operation.id, JSON.stringify({ ...payload, episodesWritten: true }));
+      if (!await isCurrentOwner(payload)) {
+        await repository.checkpointOperation(operation.id, JSON.stringify({ ...payload, episodesWritten: true }));
+        throw accountChanged();
+      }
     }
-    if (updateSubject) await client.setSubjectCollectionType(payload.subjectId, watched ? 2 : 3);
+    // Only the last queued edit can use the local progress without seeing later optimistic changes.
+    if (!repository.pendingSubjectIds(operation.id).includes(payload.subjectId)) {
+      if (!payload.episodesWritten) {
+        await writeProgress(payload.subjectId, payload.episodeIds, watched ? 2 : 0);
+        if (watched) await repository.recordSubjectWatchedAt(payload.subjectId, payload.watchedAt ?? operation.createdAt);
+      }
+      const subject = await repository.getSubject(payload.subjectId);
+      if (watched) {
+        const complete = subject?.totalEpisodesKnown && subject.eps > 0 && subject.epStatus === subject.eps;
+        if (!complete && payload.completesSubject && subject?.collectionType === 2 && subject.completedAt === payload.watchedAt) {
+          const { subject: previous } = JSON.parse(operation.rollback);
+          if (previous) await repository.setSubjectState(payload.subjectId, previous);
+        }
+        payload.completesSubject = Boolean(complete && (subject.collectionType === 3 || (subject.collectionType === 2 && payload.completesSubject)));
+      } else if (payload.reopensSubject || subject?.collectionType === 2) {
+        const ids = new Set(payload.episodeIds);
+        payload.reopensSubject = (subject?.collectionType === 2 || subject?.collectionType === 3)
+          && (await repository.listEpisodes(payload.subjectId)).some(ep => ids.has(ep.id) && ep.collectionType !== 2);
+      }
+    }
+    // A refusal of the next step must not undo the acknowledged episode write.
+    operation.payload = JSON.stringify({ ...payload, episodesWritten: true });
+    if (!(watched ? payload.completesSubject : payload.reopensSubject)) return;
+    if (!payload.episodesWritten) await repository.checkpointOperation(operation.id, operation.payload);
+    if (!await isCurrentOwner(payload)) throw accountChanged();
+    await client.setSubjectCollectionType(payload.subjectId, watched ? 2 : 3);
   }
 
   async function startMode(subject: SubjectRow): Promise<'seasonal' | 'backlog'> {
-    if (subject.seasonKey) return 'seasonal';
-    const queued = await queuedSeasons(repository);
-    return isEarlyPremiere(queued.get(subject.id), subject.airDate, todayInShanghai(clock())) ? 'seasonal' : 'backlog';
+    const { resolve } = await premiereContext();
+    return resolve(subject.id, subject).isCurrentSeason ? 'seasonal' : 'backlog';
   }
 
   async function applySuccessfulOperation(operation: PendingOperation): Promise<void> {
     const payload = JSON.parse(operation.payload) as OperationPayload;
-    if (repository.pendingSubjectIds().includes(payload.subjectId)) return;
+    const type = operation.kind === 'set_collection' ? payload.type
+      : payload.completesSubject ? 2 : payload.reopensSubject ? 3 : null;
+    if (!type || repository.pendingSubjectIds().includes(payload.subjectId) || !await isCurrentOwner(payload)) return;
     const subject = await repository.getSubject(payload.subjectId);
-    if (operation.kind === 'set_collection' && payload.type && subject) {
-      await repository.setSubjectState(payload.subjectId, {
-        collectionType: payload.type,
-        plannerMode: payload.type === 3 && !subject.plannerMode ? await startMode(subject) : subject.plannerMode,
-        completedAt: payload.type === 2 ? subject.completedAt ?? clock().toISOString() : null
-      });
-    }
-    if (operation.kind === 'episodes_watched' && payload.episodeIds) {
-      for (const episodeId of payload.episodeIds) await repository.markEpisodeWatched(episodeId);
-      const watchedAt = payload.watchedAt ?? operation.createdAt;
-      await repository.recordSubjectWatchedAt(payload.subjectId, watchedAt);
-      if (payload.completesSubject && subject) {
-        await repository.setSubjectState(subject.id, {
-          collectionType: 2,
-          plannerMode: subject.plannerMode,
-          completedAt: subject.completedAt ?? clock().toISOString()
-        });
-      }
-    }
-    if (operation.kind === 'episodes_unwatched' && payload.episodeIds) {
-      for (const episodeId of payload.episodeIds) await repository.markEpisodeUnwatched(episodeId);
-      if (payload.reopensSubject && subject) {
-        await repository.setSubjectState(subject.id, {
-          collectionType: 3,
-          plannerMode: subject.plannerMode,
-          completedAt: null
-        });
-      }
-    }
+    if (!subject) return;
+    await repository.setSubjectState(subject.id, {
+      collectionType: type,
+      plannerMode: type === 3 && !subject.plannerMode ? await startMode(subject) : subject.plannerMode,
+      completedAt: type === 2 ? subject.completedAt ?? clock().toISOString() : null
+    });
   }
 
   async function rollbackOperation(operation: PendingOperation, error: string): Promise<void> {
@@ -463,19 +584,19 @@ export function createDashboardService({
     }
     const rollback = JSON.parse(operation.rollback) as {
       subject?: ReturnType<typeof subjectState> | null;
-      episodes?: Array<{ id: number; collectionType: number }>;
+      episodes?: EpisodeProgressUpdate[];
     };
-    for (const episode of rollback.episodes ?? []) {
-      if (episode.collectionType === 2) await repository.markEpisodeWatched(episode.id);
-      else await repository.markEpisodeUnwatched(episode.id);
+    const payload = JSON.parse(operation.payload) as OperationPayload;
+    const sameAccount = await isCurrentOwner(payload);
+    if (sameAccount && !payload.episodesWritten && rollback.episodes?.length) {
+      await repository.setEpisodeProgress(payload.subjectId, rollback.episodes);
     }
-    if (rollback.subject) {
-      await repository.setSubjectState(rollback.subject.id, rollback.subject);
-      if (operation.kind === 'episodes_watched') {
-        const { watchedAt } = JSON.parse(operation.payload) as { watchedAt?: string };
-        if (watchedAt) {
-          await repository.setSubjectLastWatchedAt(rollback.subject.id, rollback.subject.lastWatchedAt ?? null, watchedAt);
-        }
+    if (sameAccount && rollback.subject) {
+      if (operation.kind === 'set_collection' || payload.completesSubject || payload.reopensSubject) {
+        await repository.setSubjectState(rollback.subject.id, rollback.subject);
+      }
+      if (!payload.episodesWritten && payload.watchedAt) {
+        await repository.setSubjectLastWatchedAt(rollback.subject.id, rollback.subject.lastWatchedAt ?? null, payload.watchedAt);
       }
     }
     const message = getSafeCollectionActionError(new Error(error));
@@ -528,8 +649,10 @@ export function createDashboardService({
       const subjects = seasonal.filter((subject) =>
         subject.unwatchedProgressEpisodeCount > 0 || !hasWatchedAllEpisodes(subject, subject.progressEpisodes)
       );
+      const schedule = buildReminderSchedule(subjects.flatMap(subject => subject.unwatchedMainEpisodes), clock());
+      nextReminderAt = Math.min(nextReminderAt, schedule.nextReminderAt);
       return {
-        pendingEpisodes: buildReminderCandidates(subjects.flatMap((subject) => subject.unwatchedMainEpisodes), todayInShanghai(clock())),
+        pendingEpisodes: schedule.pendingEpisodes,
         subjects: subjects.map(compactSubject),
         lastSyncAt,
         lastError: lastError ? getSafeCollectionActionError(new Error(lastError)) : null,
@@ -569,16 +692,15 @@ export function createDashboardService({
     },
 
     async getWishlist(query, year) {
-      const [data, queued] = await Promise.all([repository.listWishlist(query.trim(), year), queuedSeasons(repository)]);
-      const today = todayInShanghai(clock());
-      return {
-        ...data,
-        items: data.items.map((subject) => ({
-          ...subject,
-          isCurrentSeason: subject.isCurrentSeason || isEarlyPremiere(queued.get(subject.id), subject.airDate, today),
-          isUpcoming: Boolean(subject.airDate && subject.airDate > today)
-        }))
-      };
+      const { resolve, hasExtraDates } = await premiereContext();
+      // A newly confirmed date can move an item out of the SQL 'unknown' bucket.
+      const data = await repository.listWishlist(query.trim(), hasExtraDates ? null : year);
+      const items = data.items.map(subject => ({ ...subject, ...resolve(subject.id, subject) }));
+      if (!hasExtraDates) return { ...data, items };
+      const years = new Set(query.trim() ? data.years : []);
+      for (const item of items) if (item.airYear) years.add(item.airYear);
+      return { years: [...years].sort((a, b) => b - a),
+        items: year === null ? items : items.filter(item => item.airYear === (year === 'unknown' ? null : year)) };
     },
 
     async getCalendar() {
@@ -591,12 +713,13 @@ export function createDashboardService({
 
     getAnimeSubject: seasonMatches.lookup,
 
-    saveSeasonMatch(input) {
-      return seasonMatches.save(input, () => {
+    async saveSeasonMatch(input) {
+      await seasonMatches.save(input, () => {
         const offset = seasonKeys().indexOf(input.seasonKey) - 1;
         if (offset === -1 || offset === 0 || offset === 1 || offset === 2) return readUpcomingSeason(offset);
         throw Object.assign(new Error('该季度已不在新番表中，请刷新后重试。'), { statusCode: 409 });
       });
+      seenSeasons.delete(input.seasonKey);
     },
 
     async getUpcomingSeason(offset = 1) {
@@ -604,11 +727,13 @@ export function createDashboardService({
     },
 
     async saveBroadcastOverride(input) {
+      protectedSubjectIds?.add(input.subjectId);
       await repository.saveBroadcastOverride(input);
       publish({ type: 'data', subjectIds: [input.subjectId], scopes: ['calendar'] });
     },
 
     async deleteBroadcastOverride(subjectId) {
+      protectedSubjectIds?.add(subjectId);
       await repository.deleteBroadcastOverride(subjectId);
       publish({ type: 'data', subjectIds: [subjectId], scopes: ['calendar'] });
     },
@@ -714,6 +839,9 @@ export function createDashboardService({
 
     async dismissFailedOperation(id): Promise<void> {
       const operation = await getFailedOperation(id);
+      if (operation.state === 'paused') {
+        for (const subjectId of operationSubjectIds(operation)) await repository.invalidateCollectionSnapshot(subjectId);
+      }
       await repository.dismissFailedOperation(id, clock().toISOString());
       if (operation.state === 'paused') operationQueue?.start();
       await clearResolvedOperationError(operation);
@@ -735,19 +863,14 @@ export function createDashboardService({
     },
 
     async markEpisodeWatched(episodeId) {
-      const episode = await repository.getEpisode(episodeId);
-      if (!episode) {
-        throw new Error(`Episode ${episodeId} was not found`);
-      }
+      const episode = await requireEpisode(episodeId);
       if (episode.collectionType === 2) return;
       await markEpisodesWatched(episode.subjectId, [episodeId], clock());
     },
 
     async markEpisodeUnwatched(episodeId) {
-      const episode = await repository.getEpisode(episodeId);
-      if (!episode) {
-        throw new Error(`Episode ${episodeId} was not found`);
-      }
+      const episode = await requireEpisode(episodeId);
+      if (episode.collectionType !== 2) return;
       await markEpisodesUnwatched(episode.subjectId, [episode]);
     },
 
@@ -789,6 +912,10 @@ export function createDashboardService({
     },
 
     async addSubjectToWatching(subjectId) {
+      const { resolve } = await premiereContext();
+      if (resolve(subjectId, await repository.getSubject(subjectId)).isUpcoming) {
+        throw Object.assign(new Error('尚未播出，可以先加入想看'), { statusCode: 400 });
+      }
       if (operationQueue) return enqueueCollectionOperation(null, 'add_watching', { subjectId });
       return startCollectionAction(() => client.addSubjectToWatching(subjectId));
     },
@@ -801,10 +928,10 @@ export function createDashboardService({
     async addUpcomingToWishlist(subjectId) {
       if (operationQueue) {
         const { subject, seasonKey } = await requireUpcomingWishlistCandidate(subjectId);
+        if (!subject) return enqueueCollectionOperation(null, 'add_wishlist', { subjectId, seasonKey });
         await queueAutoWatchSubject(repository, { subjectId, seasonKey });
-        return subject
-          ? service.getSyncStatus()
-          : enqueueCollectionOperation(null, 'add_wishlist', { subjectId });
+        publish({ type: 'data', subjectIds: [subjectId], scopes: ['wishlist', 'search'] });
+        return service.getSyncStatus();
       }
       return startCollectionAction(async () => {
         const { subject, seasonKey } = await requireUpcomingWishlistCandidate(subjectId);
@@ -818,11 +945,13 @@ export function createDashboardService({
       if (subject.collectionType !== 1) {
         throw Object.assign(new Error('Only wishlist subjects can be started'), { statusCode: 400 });
       }
-      if (subject.airDate && subject.airDate > todayInShanghai(clock())) {
+      const { resolve } = await premiereContext();
+      const status = resolve(subjectId, subject);
+      if (status.isUpcoming) {
         throw Object.assign(new Error('尚未播出，已保留在想看'), { statusCode: 400 });
       }
       if (operationQueue) {
-        const plannerMode = await startMode(subject);
+        const plannerMode = status.isCurrentSeason ? 'seasonal' : 'backlog';
         return enqueueCollectionOperation(subject, 'set_collection', { subjectId, type: 3 }, () =>
           repository.setSubjectState(subjectId, { collectionType: 3, plannerMode, completedAt: null }));
       }
@@ -897,53 +1026,50 @@ export function createDashboardService({
       if (!trimmed) {
         return [];
       }
-      const [results, history, queued] = await Promise.all([
+      const [results, history, premiere] = await Promise.all([
         client.searchAnimeSubjects(trimmed),
         getHistory(),
-        queuedSeasons(repository)
+        premiereContext()
       ]);
-      const today = todayInShanghai(clock());
       const pending = new Set(repository.pendingSubjectIds?.());
       return Promise.all(results.map(async (result) => {
         const subject = await repository.getSubject(result.id);
+        const status = premiere.resolve(result.id, subject, result.airDate);
+        const { airDate, airTime, premiereSeason } = status;
+        const hit = { ...result, airDate, airTime, premiereSeason };
         const archived = pending.has(result.id) ? undefined : history?.byId.get(result.id);
         const collectionType = archived ?? subject?.collectionType ?? null;
-        if (collectionType === 2 || collectionType === 5 || (!history && !subject)) {
-          const label = collectionType === 2 ? '已看过' : collectionType === 5 ? '已抛弃' : '收藏状态暂不可用';
-          return { ...result, collectionType, watchAction: null, watchActionLabel: label,
+        if (collectionType === 2 || collectionType === 5 || (!subject && (!history || pending.has(result.id)))) {
+          const label = collectionType === 2 ? '已看过' : collectionType === 5 ? '已抛弃'
+            : pending.has(result.id) ? '等待同步' : '收藏状态暂不可用';
+          return { ...hit, collectionType, watchAction: null, watchActionLabel: label,
             wishlistAction: null, wishlistActionLabel: label };
         }
         return {
-          ...result, collectionType,
-          ...getAnimeSearchWatchAction(result, subject, today, queued.get(result.id)),
+          ...hit, collectionType,
+          ...getAnimeSearchWatchAction(subject, status),
           ...getAnimeSearchWishlistAction(subject)
         };
       }));
     },
 
     async dismissEpisode(episodeId) {
-      const episode = await repository.getEpisode(episodeId);
-      if (!episode) {
-        throw Object.assign(new Error(`Episode ${episodeId} was not found`), { statusCode: 404 });
-      }
+      const episode = await requireEpisode(episodeId);
       await repository.dismissEpisode(episodeId, `${todayInShanghai(clock())}T00:00:00+08:00`);
       publish({ type: 'data', subjectIds: [episode.subjectId], scopes: ['dashboard'] });
     },
 
     async snoozeEpisodeUntilTomorrow(episodeId) {
-      const episode = await repository.getEpisode(episodeId);
-      if (!episode) {
-        throw Object.assign(new Error(`Episode ${episodeId} was not found`), { statusCode: 404 });
-      }
+      const episode = await requireEpisode(episodeId);
       const subject = await repository.getSubject(episode.subjectId);
       if (!subject || subject.plannerMode !== 'seasonal' || subject.collectionType !== 3) {
         throw Object.assign(new Error('Only seasonal reminders can be snoozed'), { statusCode: 400 });
       }
-      const today = todayInShanghai(clock());
-      if (buildReminderCandidates([episode], today).length !== 1) {
+      const now = clock();
+      if (buildReminderCandidates([episode], now).length !== 1) {
         throw Object.assign(new Error('Only pending reminders can be snoozed'), { statusCode: 400 });
       }
-      await repository.snoozeEpisodeUntil(episodeId, shiftAirDate(today, 1));
+      await repository.snoozeEpisodeUntil(episodeId, shiftAirDate(todayInShanghai(now), 1));
       publish({ type: 'data', subjectIds: [episode.subjectId], scopes: ['dashboard'] });
     }
   };
@@ -1046,10 +1172,11 @@ function createCollectionHistory(client: BangumiClient) {
     await Promise.all(([2, 5] as const).map(async type => {
       let offset = 0;
       while (true) {
-        const page = await client.getAnimeCollections(username, type, 100, offset);
+        const page = await client.getAnimeCollections(username, type, 50, offset);
         for (const item of page.data) {
           const id = item.subject_id ?? item.subject.id;
           history.byId.set(id, type);
+          if (!item.subject) continue;
           const { name, name_cn, date } = item.subject;
           if (!date || !isValidDate(date)) continue;
           for (const title of [name, name_cn]) {
@@ -1082,22 +1209,18 @@ function createCollectionHistory(client: BangumiClient) {
   };
 }
 
-function getAnimeSearchWatchAction(result: { airDate: string }, subject: SubjectRow | null, today: string, reservation?: string) {
-  const seasonal = subject?.seasonKey || isEarlyPremiere(reservation, subject?.airDate ?? result.airDate, today);
-  if (!subject) {
-    return result.airDate && result.airDate > today
-      ? { watchAction: null, watchActionLabel: '尚未播出' }
-      : { watchAction: 'add' as const, watchActionLabel: seasonal ? '开始追番' : '加入补番' };
-  }
-  if (subject.collectionType === 3) return { watchAction: null, watchActionLabel: '已在看' };
-  if (subject.collectionType === 4) return {
+function getAnimeSearchWatchAction(subject: SubjectRow | null, status: {
+  isUpcoming: boolean; isCurrentSeason: boolean; premiereUnknown: boolean
+}) {
+  if (subject?.collectionType === 3) return { watchAction: null, watchActionLabel: '已在看' };
+  if (subject?.collectionType === 4) return {
     watchAction: 'resume' as const,
     watchActionLabel: subject.plannerMode === 'seasonal' ? '恢复追番' : '恢复补番'
   };
-  if (subject.airDate && subject.airDate > today) return { watchAction: null, watchActionLabel: '尚未播出' };
+  if (status.isUpcoming) return { watchAction: null, watchActionLabel: '尚未播出' };
   return {
-    watchAction: 'start' as const,
-    watchActionLabel: seasonal ? '开始追番' : '加入补番'
+    watchAction: subject ? 'start' as const : 'add' as const,
+    watchActionLabel: status.isCurrentSeason ? '开始追番' : status.premiereUnknown ? '加入在看' : '加入补番'
   };
 }
 

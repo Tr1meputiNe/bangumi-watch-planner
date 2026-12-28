@@ -2,6 +2,18 @@ export function displaySubjectName(name: string, nameCn: string): string {
   return nameCn || name;
 }
 
+export function seasonLabel(seasonKey: string): string {
+  const [, year, quarter] = seasonKey.match(/^(\d{4})Q([1-4])$/) ?? [];
+  if (!year || !quarter) return '下季度';
+  return `${year} ${['冬', '春', '夏', '秋'][Number(quarter) - 1]}季`;
+}
+
+export function premiereLabel(item: { airDate?: string | null; airTime?: string; premiereSeason?: string; airYear?: number | null }): string {
+  const date = item.airDate || (item.premiereSeason && seasonLabel(item.premiereSeason)) || item.airYear;
+  if (!date) return '';
+  return item.airTime ? `${date} ${item.airTime}` : String(date);
+}
+
 export function displayEpisodeTitle(name: string, nameCn: string, sort: number): string {
   const title = nameCn || name;
   return title || `第 ${sort} 集`;

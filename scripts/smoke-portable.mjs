@@ -37,7 +37,13 @@ try {
   }
   if (!status || status.authenticated !== false) throw new Error(`Clean first launch failed: ${output}`);
   const html = await (await fetch(base, { signal: AbortSignal.timeout(2000) })).text();
-  if (!html.includes('Bangumi Watch Planner')) throw new Error('Packaged web assets are missing');
+  if (!html.includes('<title>Bangumi</title>') || !html.includes('href="/planner.svg"')) {
+    throw new Error('Packaged page title or icon link is missing');
+  }
+  const icon = await fetch(`${base}/planner.svg`, { signal: AbortSignal.timeout(2000) });
+  if (!icon.ok || !icon.headers.get('content-type')?.includes('image/svg+xml') || !(await icon.text()).includes('<svg')) {
+    throw new Error('Packaged home icon is unavailable');
+  }
   const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((match) => match[1]);
   if (assets.length < 2) throw new Error('Packaged asset manifest is missing');
   for (const asset of assets) {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, HardDrive, Pause, Rss } from 'lucide-react';
 import {
   dropSubject,
   getSubjectEpisodes,
@@ -92,10 +93,10 @@ function WatchingList({ dashboard, disabled, refreshVersion = 0, onChanged, onEr
   return (
     <div className="workspace">
       <section className="panel watching-panel" aria-label="在看动画">
-        <div className="panel-title compact">
-          <div><h2>在看动画</h2></div>
-          <strong><MotionValue value={dashboard.subjects.length} /></strong>
-        </div>
+        <header className="page-title">
+          <h1>在看动画</h1>
+          <MotionValue className="page-count" value={dashboard.subjects.length}>{dashboard.subjects.length} 部</MotionValue>
+        </header>
         <div className="subject-list">
           {dashboard.subjects.length === 0 ? <div className="empty">暂无正在追的新番。</div> : null}
           {dashboard.subjects.filter((subject) => !hiddenSubjectIds.has(subject.id)).map((subject, index) => (
@@ -192,18 +193,12 @@ function SubjectItem({
   return (
     <article className="subject-row motion-item" style={motionStyle(index, `watching-subject-${subject.id}`)}>
       <a className="subject-cover" href={subject.url} target="_blank" rel="noreferrer" aria-label={subjectTitle}>
-        <CoverImage src={subject.image} fallback={subject.nameCn || subject.name} />
+        <CoverImage src={subject.image} />
       </a>
       <div className="subject-detail">
         <div className="subject-heading">
-          <div className="subject-heading-copy">
-            <a href={subject.url} target="_blank" rel="noreferrer">{subjectTitle}</a>
-            <span>{unwatchedCount > 0 ? `${unwatchedCount} 集未看` : '已同步'}</span>
-          </div>
-          <div className="subject-heading-actions">
-            <button type="button" className="secondary" disabled={disabled} onClick={onHold}>搁置</button>
-            <LongPressButton subjectTitle={subjectTitle} disabled={disabled} onCommit={onDrop} />
-          </div>
+          <a href={subject.url} target="_blank" rel="noreferrer">{subjectTitle}</a>
+          <span>{unwatchedCount > 0 ? `${unwatchedCount} 集未看` : '已同步'}</span>
         </div>
         <div className="progress-row">
           <MotionValue value={progressText}>{progressText}</MotionValue>
@@ -212,6 +207,10 @@ function SubjectItem({
         {subject.nextEpisode ? (
           <p>下一集：{displayEpisodeTitle(subject.nextEpisode.name, subject.nextEpisode.nameCn, subject.nextEpisode.sort)} · <span>{formatEpisodeAirdate(subject.nextEpisode.airdate, subject.nextEpisode.airTime)}</span></p>
         ) : <p>暂无未看的本篇集数</p>}
+        <div className="subject-heading-actions">
+          <button type="button" className="ghost" disabled={disabled} onClick={onHold}><Pause size={14} aria-hidden="true" />搁置</button>
+          <LongPressButton subjectTitle={subjectTitle} disabled={disabled} onCommit={onDrop} />
+        </div>
       </div>
       <div className="watching-tools">
         <div className="watching-actions">
@@ -223,18 +222,18 @@ function SubjectItem({
             aria-label={`${expanded ? '收起' : '查看'}${subjectTitle}集数`}
             aria-expanded={expanded}
           >
-            {expanded ? '收起集数' : '查看集数'}
+            {expanded ? '收起集数' : '查看集数'}<ChevronDown size={16} aria-hidden="true" />
           </button>
           <button
             type="button"
-            className="secondary subject-rss-toggle"
+            className="ghost subject-rss-toggle"
             onClick={() => setRssOpen((current) => !current)}
             disabled={disabled}
             aria-label={`${subjectTitle} 下载与订阅`}
             aria-expanded={rssOpen}
             aria-controls={rssOpen ? `subject-rss-${subject.id}` : undefined}
-          >下载与订阅</button>
-          {media.available ? <button type="button" className="ghost" onClick={() => media.manage(subject.id)}>本地文件</button> : null}
+          ><Rss size={15} aria-hidden="true" />下载与订阅</button>
+          {media.available ? <button type="button" className="ghost" onClick={() => media.manage(subject.id)}><HardDrive size={16} aria-hidden="true" />本地文件</button> : null}
         </div>
         {rssOpen ? <SubjectRssPanel id={`subject-rss-${subject.id}`} subjectId={subject.id} disabled={disabled} /> : null}
         {expanded && loadingEpisodes ? <p role="status">正在加载集数。</p> : null}
@@ -246,6 +245,7 @@ function SubjectItem({
             subjectTitle={subjectTitle}
             episodes={episodes}
             totalEpisodes={subject.eps}
+            currentEpisodeId={subject.nextEpisode?.id}
             disabled={disabled || loadingEpisodes}
             motionKey="watching-episode"
             onWatchedThrough={(episodeId) => void runGridAction(() => onWatchedThrough(episodeId))}

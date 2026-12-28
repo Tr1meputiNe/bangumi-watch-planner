@@ -1,6 +1,6 @@
 {
   "name": "bangumi-watch-planner",
-  "version": "1.4.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,6 +17,9 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true
   },
   "dependencies": {
     "@fastify/static": "^10.1.2",

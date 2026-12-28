@@ -22,23 +22,12 @@
   font-size: 0.875rem;
 }
 
-.secondary-page .wishlist-filters label {
-  min-width: 0;
-}
-
-.upcoming-season-panel .wishlist-hero {
-  padding-bottom: 0;
-  margin-bottom: var(--space-block);
-  border: 0;
-}
-
-.season-title, .season-toolbar, .season-picker {
+.season-toolbar, .season-picker {
   display: flex;
   align-items: center;
   gap: 12px;
 }
 
-.season-title { align-items: baseline; flex-wrap: wrap; gap: var(--space-copy) var(--space-xs); }
 .season-toolbar { flex-wrap: wrap; justify-content: space-between; margin-bottom: var(--space-row); }
 .season-toolbar input { width: min(100%, 240px); }
 .season-source { display: inline-flex; align-items: center; min-height: 40px; font-size: 13px; text-decoration: none; }
@@ -106,8 +95,6 @@
   box-shadow: 0 16px 80px #13081838;
 }
 .season-match-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
-.season-match-dialog::backdrop { background: #15101d9c; backdrop-filter: blur(5px); }
-body:has(.season-match-dialog[open]) { overflow: hidden; }
 .season-match-dialog > header {
   display: flex;
   align-items: center;
@@ -180,11 +167,6 @@ body:has(.season-match-dialog[open]) { overflow: hidden; }
   .upcoming-season-panel .wishlist-hero { row-gap: var(--space-copy); }
 }
 
-.secondary-page .wishlist-filters :is(input, select) {
-  width: 100%;
-  min-width: 0;
-}
-
 .secondary-page .wishlist-list {
   align-items: stretch;
 }
@@ -226,10 +208,6 @@ body:has(.season-match-dialog[open]) { overflow: hidden; }
 .secondary-page .calendar-overview > div,
 .secondary-page .wishlist-hero > div {
   min-width: 0;
-}
-
-.secondary-page .calendar-overview-actions {
-  flex-wrap: wrap;
 }
 
 .secondary-page .calendar-day-heading,
@@ -286,17 +264,6 @@ body:has(.season-match-dialog[open]) { overflow: hidden; }
   font-size: 0.875rem;
 }
 
-.secondary-page .held-subject-row .subject-heading > a,
-.secondary-page .held-subject-row .subject-detail > p {
-  overflow-wrap: anywhere;
-}
-
-.secondary-page .held-subject-row .backlog-subject-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
 @media (max-width: 39.999rem) {
   .secondary-page .wishlist-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -319,13 +286,6 @@ body:has(.season-match-dialog[open]) { overflow: hidden; }
     width: 40px;
   }
 
-  .secondary-page .held-subject-row {
-    grid-template-columns: 56px minmax(0, 1fr);
-  }
-
-  .secondary-page .held-subject-row .subject-cover {
-    width: 56px;
-  }
 }
 
 @media (max-width: 25rem) {
@@ -343,5 +303,4 @@ body:has(.season-match-dialog[open]) { overflow: hidden; }
     align-items: baseline;
     gap: var(--space-controls);
   }
-  .secondary-page .held-subject-row .backlog-subject-actions button { padding-inline: 8px; }
 }

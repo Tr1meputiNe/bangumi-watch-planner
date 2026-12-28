@@ -159,6 +159,24 @@ describe('managed media', () => {
     expect((await app.inject({ url: '/api/subjects/1/mikan', remoteAddress: '127.0.0.9' })).statusCode).toBe(403);
   });
 
+  it('plays each episode once and keeps the selected version in a series playlist', async () => {
+    const { app, url, folder, qb, task, media } = await fixture();
+    const contentPath = join(folder, 'another version.mp4');
+    await writeFile(contentPath, 'other version');
+    qb.tasks.mockResolvedValue([task, { ...task, hash: 'b'.repeat(40), contentPath }]);
+    const { files } = await media.list();
+    expect(files).toHaveLength(2);
+    for (const file of files) {
+      const link = new URL((await app.inject({
+        method: 'POST', url: '/api/media/' + file.id + '/link?series=1', headers
+      })).json().url);
+      const playlist = (await app.inject(link.pathname + link.search)).body;
+      expect(playlist.match(/#EXTINF/g)).toHaveLength(1);
+      expect(playlist).toContain('/api/media/' + file.id + '/stream');
+      if (url !== '/api/media/' + file.id) expect(playlist).not.toContain(url);
+    }
+  });
+
   it('issues a read-only, IP-scoped media playlist only for an explicit series request', async () => {
     const { app, url } = await fixture();
     const link = async (suffix: string) => new URL((await app.inject({

@@ -242,6 +242,25 @@ describe('durable operation queue', () => {
     consoleError.mockRestore();
   });
 
+  it('still retries and drains other shows if reporting an outage fails', async () => {
+    let now = Date.now();
+    const execute = vi.fn().mockRejectedValueOnce(new BangumiApiError('timeout', 504)).mockResolvedValue(undefined);
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    for (const key of ['a', 'b']) {
+      await repository.enqueueOperation({ resourceKey: key, kind: 'episodes_watched', payload: '{}', rollback: '{}',
+        retryUntil: new Date(now + 60_000).toISOString() });
+    }
+    const queue = createOperationQueue({
+      repository, execute, clock: () => new Date(now), delay: async ms => { now += ms; },
+      onDeferred: async () => { throw new Error('notification failed'); }
+    });
+    queue.start();
+    await queue.waitForIdle();
+    expect(execute.mock.calls.map(([op]) => op.resourceKey)).toEqual(['a', 'b', 'a']);
+    expect(await repository.countPendingOperations()).toBe(0);
+    expect(consoleError).toHaveBeenCalledOnce();
+  });
+
   it('continues after an expiry callback throws', async () => {
     const now = new Date('2026-07-19T04:00:00.000Z');
     const expiredId = await repository.enqueueOperation({

@@ -8,9 +8,8 @@ export function todayInShanghai(now = new Date()): string {
 }
 
 export function weekdayFromDate(dateString: string): number | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateString)) return null;
-  const date = new Date(`${dateString}T00:00:00Z`);
-  return Number.isNaN(date.getTime()) ? null : date.getUTCDay() || 7;
+  const date = parseAirDate(dateString);
+  return date ? date.getUTCDay() || 7 : null;
 }
 
 function parseAirDate(value: string): Date | null {
@@ -21,6 +20,10 @@ function parseAirDate(value: string): Date | null {
 
 export function isValidDate(value: string): boolean {
   return parseAirDate(value) !== null;
+}
+
+export function isValidAirTime(value: string): boolean {
+  return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
 
 export function shiftAirDate(airDate: string, days: number): string {

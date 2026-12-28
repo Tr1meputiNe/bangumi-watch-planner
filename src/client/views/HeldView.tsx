@@ -40,11 +40,7 @@ export default function HeldView({ subjects, disabled, onChanged, onError }: {
   return (
     <div className="backlog-workspace held-workspace secondary-page">
       <header className="backlog-overview" aria-label="搁置概览">
-        <div className="backlog-overview-copy">
-
-          <h1>搁置</h1>
-
-        </div>
+        <h1>搁置</h1>
         <dl className="backlog-overview-stats held-overview-stats">
           <div><dt>全部</dt><dd><MotionValue value={visibleSubjects.length}>{visibleSubjects.length} 部</MotionValue></dd></div>
           <div><dt>本季追番</dt><dd><MotionValue value={seasonalCount}>{seasonalCount} 部</MotionValue></dd></div>
@@ -53,10 +49,6 @@ export default function HeldView({ subjects, disabled, onChanged, onError }: {
       </header>
 
       <section className="backlog-section held-library" aria-label="已搁置动画">
-        <header className="backlog-section-header">
-          <div><span className="panel-eyebrow">统一片库</span><h2>已搁置动画</h2></div>
-          <strong className="backlog-section-count"><MotionValue value={visibleSubjects.length}>{visibleSubjects.length} 部</MotionValue></strong>
-        </header>
         {visibleSubjects.length > 0 ? (
           <div className="backlog-subject-list">
             {visibleSubjects.map((subject, index) => (
@@ -89,7 +81,7 @@ function HeldSubjectItem({ index, subject, disabled, onResume, onDrop }: {
   return (
     <article className="subject-row backlog-subject-row held-subject-row motion-item" style={motionStyle(index, `held-subject-${subject.id}`)}>
       <a className="subject-cover" href={subject.url} target="_blank" rel="noreferrer" aria-label={title}>
-        <CoverImage src={subject.image} fallback={title} />
+        <CoverImage src={subject.image} />
       </a>
       <div className="subject-detail">
         <div className="subject-heading">

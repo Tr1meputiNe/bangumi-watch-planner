@@ -153,9 +153,7 @@ export default function BacklogView({ data, disabled, onChanged, onError }: Prop
   return (
     <div className="free-backlog">
       <header className="free-backlog-hero">
-        <div>
-          <div className="free-backlog-title-line"><h1>补番</h1><span className="free-backlog-count">片库 {data.active.length} 部</span></div>
-        </div>
+        <div className="page-title"><h1>补番</h1><span className="page-count">片库 {data.active.length} 部</span></div>
         <button type="button" className="secondary free-backlog-pick" onClick={pickCandidates}
           disabled={actionsDisabled || eligible.length === 0 || (eligible.length === 1 && candidates[0]?.id === eligible[0].id)}>
           <Shuffle size={17} aria-hidden="true" />{candidateIds === null ? '帮我挑一部' : '换一批'}
@@ -188,7 +186,7 @@ export default function BacklogView({ data, disabled, onChanged, onError }: Prop
         <header className="free-backlog-section-heading free-backlog-library-heading">
           <div className="free-backlog-title-line"><h2>全部待补</h2><span className="free-backlog-count">{keyword ? `${matching.length} 部符合` : `${data.active.length} 部`}</span></div>
           <div className="free-backlog-toolbar">
-            <label className="free-backlog-search">
+            <label className="library-search">
               <Search size={16} aria-hidden="true" />
               <input type="search" aria-label="搜索补番" placeholder="搜索番名" value={query}
                 onChange={(event) => { setQuery(event.target.value); setVisibleCount(PAGE_SIZE); collapseDetails(false); }} />
@@ -324,6 +322,7 @@ function SubjectProgressPanel({ subject, panelId, closing, disabled, busyAction,
         </div>}
         {episodes.length > 0 || subject.eps > 0 ? (
           <WatchProgressGrid subjectTitle={title} episodes={episodes} totalEpisodes={subject.eps} disabled={disabled}
+            currentEpisodeId={next?.id}
             motionKey={`backlog-episode-${subject.id}`}
             onWatchedThrough={(episodeId) => void onAction(`watched-through-${episodeId}`, () => markWatchedThrough(subject.id, episodeId), '进度已更新')}
             onWatched={(episodeId) => void onAction(`watched-${episodeId}`, () => markWatched(episodeId), '进度已更新')}

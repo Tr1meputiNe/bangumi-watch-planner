@@ -7,9 +7,8 @@ export function BangumiLoading({ error, onRetry }: { error: string | null; onRet
   return (
     <main className="bangumi-login-shell">
       <section className="panel bangumi-login-card" aria-label="正在连接">
-        <span className="bangumi-login-mark" aria-hidden="true">番</span>
+        <img className="bangumi-login-mark" src="/planner.svg" alt="" width="48" height="48" />
         <div>
-          <span className="panel-eyebrow">Bangumi Watch Planner</span>
           <h1>{error ? '无法连接' : '正在连接'}</h1>
           <p>{error || '正在检查 Bangumi 登录状态。'}</p>
         </div>
@@ -40,11 +39,8 @@ export function BangumiLogin({
     <main className="bangumi-login-shell">
       <section className="panel bangumi-login-card" aria-label="Bangumi 登录">
         <header className="bangumi-login-header">
-          <span className="bangumi-login-mark" aria-hidden="true">番</span>
-          <div>
-            <span className="panel-eyebrow">Bangumi Watch Planner</span>
-            <h1>连接 Bangumi</h1>
-          </div>
+          <img className="bangumi-login-mark" src="/planner.svg" alt="" width="48" height="48" />
+          <h1>连接 Bangumi</h1>
         </header>
         <p className="bangumi-login-description">
           获取个人令牌，粘贴后即可连接。

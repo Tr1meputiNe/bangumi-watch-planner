@@ -6,6 +6,12 @@ import { applyBroadcastOverrides, collectionFingerprint, parseAutoWatchQueue, qu
 import type { BangumiClient, BroadcastCatalog, EpisodeRow, SubjectWrite, SyncProgress, SyncRepository } from '../../src/server/types.js';
 
 describe('syncAnimeCollections', () => {
+  it('accepts an empty list with the default response limit of zero', async () => {
+    const client = bangumiClient({ getAnimeCollections: async () => ({ total: 0, limit: 0, data: [] }) });
+    await expect(syncAnimeCollections({ username: 'sai', client, repository: syncRepository() }))
+      .resolves.toMatchObject({ subjectsSynced: 0, episodesSynced: 0 });
+  });
+
   it('skips protected titles and discards stale episode reads if a write arrives mid-sync', async () => {
     const protectedSubjectIds = new Set([1]);
     const repository = syncRepository();
@@ -124,6 +130,9 @@ describe('syncAnimeCollections', () => {
       await repo.saveBroadcastOverride({ subjectId: 1, airDate: '2026-06-29', airTime: '01:00', dateShiftDays: -2 });
       await syncAnimeCollections({ username: 'sai', today: '2026-07-19', client, repository: repo });
       expect(await repo.listSubjectProgressEpisodes(1)).toEqual([expect.objectContaining({ airdate: '2026-06-29', airTime: '01:00' })]);
+      await repo.deleteBroadcastOverride(1);
+      await syncAnimeCollections({ username: 'sai', today: '2026-07-19', mode: 'incremental', client, repository: repo });
+      expect(await repo.getEpisode(11)).toMatchObject({ airdate: '2026-07-01', airTime: '' });
     } finally { repo.close(); }
   });
 
@@ -174,6 +183,7 @@ describe('syncAnimeCollections', () => {
       await syncAnimeCollections({ username: 'sai', today: '2026-07-19', mode: 'incremental', client, repository: repo });
       expect(await repo.getSubject(1)).toMatchObject({ plannerMode: 'seasonal' });
       expect(getSubjectEpisodes.mock.calls.filter(([id]) => id === 1)).toHaveLength(3);
+      expect(getSubjectEpisodes.mock.calls.filter(([id]) => id === 2)).toHaveLength(2);
     } finally { repo.close(); }
   });
   it('uses the same validated auto-watch queue for display and synchronization', () => {
@@ -319,10 +329,10 @@ describe('syncAnimeCollections', () => {
         return { total: 1, data: [collection(1, 1, { date: '2024-10-03' })] };
       }
       if (type === 3 && offset === 0) {
-        return { total: 51, data: [collection(3, 3)] };
+        return { total: 2, data: [collection(3, 3)] };
       }
       if (type === 3) {
-        return { total: 51, data: [collection(4, 3, { date: 'not-a-date' })] };
+        return { total: 2, data: [collection(4, 3, { date: 'not-a-date' })] };
       }
       return { total: 1, data: [collection(5, 4)] };
     });
@@ -338,15 +348,16 @@ describe('syncAnimeCollections', () => {
     const result = await syncAnimeCollections({
       username: 'sai',
       today: '2026-07-19',
+      pageSize: 1,
       client: bangumiClient({ getAnimeCollections, getSubjectEpisodes, setSubjectCollectionType }),
       repository
     });
 
     expect(getAnimeCollections.mock.calls).toEqual([
-      ['sai', 1, 50, 0],
-      ['sai', 3, 50, 0],
-      ['sai', 4, 50, 0],
-      ['sai', 3, 50, 50]
+      ['sai', 1, 1, 0],
+      ['sai', 3, 1, 0],
+      ['sai', 4, 1, 0],
+      ['sai', 3, 1, 1]
     ]);
     expect(getSubjectEpisodes).not.toHaveBeenCalledWith(1, expect.anything(), expect.anything());
     expect(getSubjectEpisodes.mock.calls.map(([subjectId]) => subjectId)).toEqual([3, 4, 5]);
@@ -398,10 +409,64 @@ describe('syncAnimeCollections', () => {
     ]);
   });
 
+  it.each([
+    ['an incomplete list', []],
+    ['conflicting subject IDs', [{ ...collection(2, 3), subject_id: 1 }]]
+  ] as const)('does not reconcile or start titles from %s', async (_case, entries) => {
+    const repository = syncRepository({
+      listCollectionSnapshots: async () => [
+        { subjectId: 1, collectionType: 3, remoteUpdatedAt: null, fingerprint: '', syncedAt: '' }
+      ]
+    });
+    const client = bangumiClient({
+      getAnimeCollections: async (_, type) => ({ total: type === 3 ? 1 : 0, data: type === 3 ? [...entries] : [] }),
+      getSubjectCollection: vi.fn(async () => null)
+    });
+    await expect(syncAnimeCollections({ username: 'sai', client, repository })).rejects.toMatchObject({ kind: 'invalid-response' });
+    expect(client.getSubjectCollection).not.toHaveBeenCalled();
+    expect(repository.deleteSubject).not.toHaveBeenCalled();
+    expect(repository.deleteCollectionSnapshot).not.toHaveBeenCalled();
+  });
+
+  it.each(['truncated', 'duplicate', 'wrong subject', 'missing total', 'incomplete episode'] as const)('preserves cached episodes on invalid data (%s)', async failure => {
+    const repository = syncRepository();
+    const episode = episodeCollection(11, 1, 1, '2026-07-01');
+    const client = bangumiClient({
+      getAnimeCollections: async (_, type) => type === 3 ? { total: 1, data: [collection(1, 3)] } : { total: 0, data: [] },
+      getSubjectEpisodes: async (_, _limit, offset) => {
+        if (failure === 'truncated') return { total: 2, data: offset ? [] : [episode] };
+        if (failure === 'duplicate') return { total: 2, data: [episode, episode] };
+        if (failure === 'missing total') return { data: [] };
+        if (failure === 'incomplete episode') {
+          Reflect.deleteProperty(episode.episode, 'name');
+          return { total: 1, data: [episode] };
+        }
+        return { total: 1, data: [episodeCollection(21, 2, 1, '2026-07-01')] };
+      }
+    });
+    await expect(syncAnimeCollections({ username: 'sai', client, repository })).rejects.toMatchObject({ kind: 'invalid-response' });
+    expect(repository.upsertSubject).not.toHaveBeenCalled();
+    expect(repository.replaceSubjectEpisodes).not.toHaveBeenCalled();
+    expect(repository.upsertCollectionSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('continues from the returned episode count when the server caps page size', async () => {
+    const getSubjectEpisodes = vi.fn(async (_id, _limit, offset) => ({
+      total: 3, data: [episodeCollection(offset + 1, 1, offset + 1, '2026-07-01')]
+    }));
+    const client = bangumiClient({
+      getAnimeCollections: async (_, type) => type === 3 ? { total: 1, data: [collection(1, 3)] } : { total: 0, data: [] },
+      getSubjectEpisodes
+    });
+    const result = await syncAnimeCollections({ username: 'sai', client, repository: syncRepository() });
+    expect(getSubjectEpisodes.mock.calls.map(([, , offset]) => offset)).toEqual([0, 1, 2]);
+    expect(result.episodesSynced).toBe(3);
+  });
+
   it('paginates every episode collection', async () => {
     const getSubjectEpisodes = vi
       .fn()
-      .mockResolvedValueOnce({ total: 1001, data: [episodeCollection(1, 1, 1, '2026-07-01')] })
+      .mockResolvedValueOnce({ total: 1001, data: Array.from({ length: 1000 }, (_, i) => episodeCollection(i + 1, 1, i + 1, '2026-07-01')) })
       .mockResolvedValueOnce({ total: 1001, data: [episodeCollection(1001, 1, 1001, '2026-07-02')] });
 
     const result = await syncAnimeCollections({
@@ -418,7 +483,7 @@ describe('syncAnimeCollections', () => {
     });
 
     expect(getSubjectEpisodes.mock.calls).toEqual([[1, 1000, 0], [1, 1000, 1000]]);
-    expect(result.episodesSynced).toBe(2);
+    expect(result.episodesSynced).toBe(1001);
   });
 
   it('reports subject progress and limits episode fetches to three at a time', async () => {
@@ -642,6 +707,7 @@ function syncRepository(overrides: Partial<SyncRepository> = {}): SyncRepository
   return {
     listCollectionSnapshots: vi.fn(async () => []),
     upsertCollectionSnapshot: vi.fn(async () => undefined),
+    invalidateCollectionSnapshot: vi.fn(async () => undefined),
     deleteCollectionSnapshot: vi.fn(async () => undefined),
     listSubjectsByCollection: vi.fn(async () => []),
     getSubject: vi.fn(async () => null),

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import WishlistView from '../../src/client/views/WishlistView.js';
 
 afterEach(() => {
+  Reflect.deleteProperty(document, 'startViewTransition');
   vi.useRealTimers();
 });
 
@@ -66,6 +67,79 @@ describe('WishlistView', () => {
     expect(screen.queryByText('未来想看')).not.toBeInTheDocument();
   });
 
+  it('keeps the new request when returning to the original year during a start', async () => {
+    let resolveStart!: (response: Response) => void;
+    let resolveAll!: (response: Response) => void;
+    const data = wishlistData();
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json(data))
+      .mockReturnValueOnce(new Promise<Response>(resolve => { resolveStart = resolve; }))
+      .mockResolvedValueOnce(Response.json({ ...data, items: [data.items[0]] }))
+      .mockReturnValueOnce(new Promise<Response>(resolve => { resolveAll = resolve; })));
+    render(<WishlistView disabled={false} refreshVersion={0} onSyncStarted={vi.fn()} onError={vi.fn()} />);
+    await userEvent.click(await screen.findByRole('button', { name: '加入补番' }));
+    await userEvent.selectOptions(screen.getByLabelText('年份'), '2026');
+    await screen.findByText('1 部');
+    await userEvent.selectOptions(screen.getByLabelText('年份'), 'all');
+    await act(async () => resolveStart(Response.json(runningSyncStatus())));
+    await act(async () => resolveAll(Response.json(data)));
+    expect(screen.getByText('2 部')).toBeInTheDocument();
+    expect(screen.getByText('未来想看')).toBeInTheDocument();
+    expect(screen.queryByText('旧番想看')).not.toBeInTheDocument();
+  });
+
+  it('prevents actions on old rows from cancelling a new year filter', async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const data = wishlistData();
+    const fetchMock = vi.fn(async (url: string) => url.endsWith('year=2026') ? pending : Response.json(data));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<WishlistView disabled={false} refreshVersion={0} onSyncStarted={vi.fn()} onError={vi.fn()} />);
+    await screen.findByText('旧番想看');
+    await userEvent.selectOptions(screen.getByLabelText('年份'), '2026');
+    await userEvent.click(screen.getByRole('button', { name: '加入补番' }));
+    await act(async () => finish(Response.json({ ...data, items: [data.items[0]] })));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('1 部')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '开始追番' })).toBeEnabled();
+  });
+
+  it('blocks stale results while typing and after a filter request fails', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(wishlistData()))
+      .mockResolvedValueOnce(Response.json({ error: '筛选失败' }, { status: 502 }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<WishlistView disabled={false} refreshVersion={0} onSyncStarted={vi.fn()} onError={vi.fn()} />);
+    const oldAction = await screen.findByRole('button', { name: '加入补番' });
+    await userEvent.type(screen.getByLabelText('搜索想看'), '本');
+    expect(oldAction).toBeDisabled();
+    await screen.findByRole('alert');
+    expect(oldAction).toBeDisabled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not let a delayed transition replace the selected year with older results', async () => {
+    const data = wishlistData();
+    const fetchMock = vi.fn(async (url: string) => {
+      const year = new URL(url, 'http://localhost').searchParams.get('year');
+      return Response.json({ ...data, items: data.items.filter(item => year === 'all' || item.airYear === Number(year)) });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<WishlistView disabled={false} refreshVersion={0} onSyncStarted={vi.fn()} onError={vi.fn()} />);
+    await screen.findByText('旧番想看');
+    let finish!: () => void;
+    Object.defineProperty(document, 'startViewTransition', {
+      configurable: true, value: (update: () => void) => { finish = update; }
+    });
+    await userEvent.selectOptions(screen.getByLabelText('年份'), '2024');
+    expect(finish).toBeTypeOf('function');
+    Reflect.deleteProperty(document, 'startViewTransition');
+    await userEvent.selectOptions(screen.getByLabelText('年份'), '2026');
+    await screen.findByText('1 部');
+    act(finish);
+    expect(screen.getByText('本季度想看')).toBeInTheDocument();
+    expect(screen.queryByText('旧番想看')).not.toBeInTheDocument();
+  });
+
   it('filters by debounced name and every year option without writing Bangumi state', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -94,6 +168,20 @@ describe('WishlistView', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/wishlist?q=%E6%B5%8B%E8%AF%95&year=unknown'));
 
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  });
+
+  it('distinguishes an undated title from an old one and shows an announced premiere', async () => {
+    const data = wishlistData();
+    const undated = { ...data.items[1], airYear: null, premiereUnknown: true };
+    const seasonOnly = { ...data.items[2], id: 204, airDate: '', premiereSeason: '2027Q2' };
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...data, items: [undated, data.items[2], seasonOnly] })));
+    render(<WishlistView disabled={false} refreshVersion={0} onSyncStarted={vi.fn()} onError={vi.fn()} />);
+    expect(await screen.findByText('日期待定')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '加入在看' })).toBeEnabled();
+    expect(screen.queryByText('旧番')).not.toBeInTheDocument();
+    expect(screen.getByText(/2027-01-01/)).toBeInTheDocument();
+    expect(screen.getByText(/2027 春季/)).toBeInTheDocument();
+    for (const button of screen.getAllByRole('button', { name: '尚未播出' })) expect(button).toBeDisabled();
   });
 
   it('labels current, older, and upcoming titles and starts only the clicked title', async () => {

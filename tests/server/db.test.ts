@@ -45,6 +45,24 @@ describe('repository', () => {
     });
   });
 
+  it('rolls back a failed batch and never changes an episode belonging to another subject', async () => {
+    await repository.upsertSubject({ ...baseSubject(), epStatus: 0 });
+    await repository.upsertSubject({ ...baseSubject(), id: 2, epStatus: 0 });
+    await repository.replaceSubjectEpisodes(1, [
+      episode({ id: 11, snoozedUntil: '2026-07-20' }), episode({ id: 12, ep: 3 })
+    ]);
+    await repository.replaceSubjectEpisodes(2, [episode({ id: 21, subjectId: 2 })]);
+    await expect(repository.setEpisodeProgress(1, [
+      { id: 11, collectionType: 2 }, { id: 12, collectionType: Number.NaN }
+    ])).rejects.toThrow();
+    expect(await repository.getEpisode(11)).toMatchObject({ collectionType: 0, snoozedUntil: '2026-07-20' });
+    expect((await repository.getSubject(1))?.epStatus).toBe(0);
+    await repository.setEpisodeProgress(1, [11, 12, 21].map(id => ({ id, collectionType: 2 })));
+    expect((await repository.getSubject(1))?.epStatus).toBe(2);
+    expect((await repository.getEpisode(21))?.collectionType).toBe(0);
+    expect((await repository.getSubject(2))?.epStatus).toBe(0);
+  });
+
   it('counts a single watched later episode instead of treating its number as completed progress', async () => {
     await repository.upsertSubject({ id: 1, name: 'Test', nameCn: '', eps: 12, epStatus: 0, image: null, url: '' });
     await repository.replaceSubjectEpisodes(1, [
@@ -325,6 +343,20 @@ describe('repository', () => {
     });
     expect(held).toMatchObject({ id: 2, nextEpisode: null, progressEpisodes: [], unwatchedMainEpisodeCount: 0 });
     expect(await repository.listSubjectsByMode('seasonal', [4])).toEqual([]);
+  });
+
+  it('matches original and Chinese wishlist titles literally, within the selected year', async () => {
+    const wish = { ...baseSubject(), collectionType: 1 as const, plannerMode: null };
+    await repository.upsertSubject({ ...wish, id: 1, name: 'A_100% Love', nameCn: '百分百', airYear: 2025 });
+    await repository.upsertSubject({ ...wish, id: 2, name: 'AB1000 Love', nameCn: '另一部', airYear: 2026 });
+    await repository.upsertSubject({ ...baseSubject(), id: 3, name: 'A_100% Love', airYear: 2025 });
+    const ids = async (query: string, year: number | null = null) =>
+      (await repository.listWishlist(query, year)).items.map(item => item.id);
+    expect(await ids('love', 2025)).toEqual([1]);
+    expect(await ids('百分')).toEqual([1]);
+    expect(await ids('A_')).toEqual([1]);
+    expect(await ids('%')).toEqual([1]);
+    expect(await ids('百分', 2026)).toEqual([]);
   });
 
   it('separates seasonal, backlog, held, wishlist, and completed subjects', async () => {

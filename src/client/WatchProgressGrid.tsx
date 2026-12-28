@@ -25,7 +25,7 @@ export default function WatchProgressGrid({ subjectTitle, episodes, totalEpisode
     if (currentEpisodeId === undefined) return;
     const box = grid.current;
     const current = box?.querySelector<HTMLButtonElement>('[aria-current="step"]');
-    if (!box || !current) return;
+    if (!box || !current || getComputedStyle(box).overflowY !== 'auto') return;
     // Move only this grid. Leave the document and keyboard focus where the user put them.
     const center = () => {
       box.scrollTop = current.offsetTop - (box.clientHeight - current.offsetHeight) / 2;

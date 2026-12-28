@@ -328,6 +328,19 @@ describe('WatchingView', () => {
     expect(screen.getByLabelText('接着看')).toHaveTextContent('暂无最近观看');
   });
 
+  it('shows failed reminder actions in the open menu and allows retrying', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ error: '无法保存提醒' }, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 })));
+    render(<WatchingView {...props} mode="today" backlog={backlog} />);
+    await userEvent.click(within(screen.getByLabelText('今日追番')).getByRole('button', { name: /更多操作/ }));
+    const menu = within(screen.getByRole('dialog'));
+    await userEvent.click(menu.getByRole('button', { name: '明天再看' }));
+    expect(await menu.findByRole('alert')).toHaveTextContent('无法保存提醒');
+    await userEvent.click(menu.getByRole('button', { name: '明天再看' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
   it.each(['已看', '明天再看', '忽略'])('shows feedback only on the pressed %s button and locks other progress actions', async (label) => {
     let finish!: () => void;
     const fetchMock = vi.fn(() => new Promise<Response>((resolve) => { finish = () => resolve(new Response(null, { status: 204 })); }));
@@ -359,6 +372,7 @@ describe('WatchingView', () => {
     render(<WatchingView {...props} mode="watching" />);
     await userEvent.click(screen.getByRole('button', { name: '查看测试番剧集数' }));
     const gridButton = await screen.findByRole('button', { name: '测试番剧 第 1 集 标为看过' });
+    expect(gridButton).toHaveAttribute('aria-current', 'step');
     await userEvent.click(screen.getByRole('button', { name: '测试番剧 下载与订阅' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('订阅暂时离线');
     await userEvent.click(screen.getByRole('button', { name: '重试连接' }));

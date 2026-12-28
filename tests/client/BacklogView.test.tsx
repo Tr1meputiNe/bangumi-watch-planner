@@ -83,6 +83,7 @@ describe('BacklogView', () => {
     await userEvent.click(screen.getByRole('button', { name: '展开集数' }));
     expect(screen.queryByRole('button', { name: /记录第.*集看过/ })).not.toBeInTheDocument();
     const grid = screen.getByLabelText('进行中的旧番集数进度');
+    expect(grid.querySelector('[aria-current="step"]')).toHaveTextContent('02');
     await userEvent.click(within(grid).getByRole('button', { name: '进行中的旧番 第 2 集 标为看过' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/subjects/101/watched-through', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ episodeId: 11 }) }));
   });

@@ -12,6 +12,7 @@ import type {
 import { fetchBangumiData, fetchBroadcastCatalog, fetchYucUpcomingCatalog, type BroadcastSchedule } from './broadcast-schedule.js';
 import { shiftAirDate, todayInShanghai, weekdayFromDate } from '../shared/date.js';
 import { getNetworkFailure, getNetworkFailureMessage } from './network-errors.js';
+import { bangumiPremiere } from './premiere.js';
 
 type BangumiClientDeps = {
   fetch?: typeof fetch;
@@ -31,6 +32,7 @@ const subjectDetails = z.object({
   id: z.number().int().positive(), type: z.number().int(), name: z.string().trim().min(1),
   // Undated anime can have an explicit null date, including on the detail endpoint.
   name_cn: optionalText, date: optionalText, eps: z.number().int().nullish(),
+  air_date: z.unknown().optional(), infobox: z.unknown().optional(),
   images: z.object({
     common: optionalText, medium: optionalText, small: optionalText, grid: optionalText, large: optionalText
   }).nullish()
@@ -194,16 +196,21 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
     }, { collectionWrite: true });
   }
 
-  function getAnimeCollections(username: string, type: BangumiCollectionType, limit: number, offset: number) {
+  async function getAnimeCollections(username: string, type: BangumiCollectionType, limit: number, offset: number) {
     const params = new URLSearchParams({
       subject_type: '2',
       type: String(type),
       limit: String(limit),
       offset: String(offset)
     });
-    return request<BangumiCollectionPage>(`/v0/users/${encodeURIComponent(username)}/collections?${params}`, {}, {
+    const page = await request<BangumiCollectionPage>(`/v0/users/${encodeURIComponent(username)}/collections?${params}`, {}, {
       firstTimeoutMs: deps.requestTimeoutMs ?? 60_000
     });
+    if (page?.total === 0 && page.data == null) return { ...page, data: [] };
+    if (!Array.isArray(page?.data) || !Number.isSafeInteger(page.total) || page.total < 0) {
+      throw new BangumiApiError('Bangumi returned invalid collection data', 502, undefined, 'invalid-response');
+    }
+    return page;
   }
 
   async function readSubjects(context: string, path: string, init?: RequestInit) {
@@ -305,9 +312,12 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
 
     async getSubjectCollection(subjectId) {
       try {
-        return await request<BangumiCollectionPage['data'][number]>(`/v0/users/-/collections/${subjectId}`);
+        const collection = await request<BangumiCollectionPage['data'][number]>(`/v0/users/-/collections/${subjectId}`);
+        // Only a confirmed 404 permits removing the cached collection and its episodes.
+        if (!collection?.subject) throw new BangumiApiError('Bangumi returned invalid collection data', 502, undefined, 'invalid-response');
+        return collection;
       } catch (error) {
-        if (error instanceof BangumiApiError && error.statusCode === 404) return null;
+        if (error instanceof BangumiApiError && error.kind === 'http' && error.statusCode === 404) return null;
         throw error;
       }
     },
@@ -318,9 +328,9 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
         offset: String(offset)
       });
       const page = await request<BangumiEpisodePage>(`/v0/users/-/collections/${subjectId}/episodes?${params}`);
-      if (page.data === null && page.total === 0) return { ...page, data: [] };
-      if (!Array.isArray(page.data)) {
-        throw new BangumiApiError(`Bangumi returned invalid episode data for subject ${subjectId}`);
+      if (page?.total === 0 && page.data == null) return { ...page, data: [] };
+      if (!Array.isArray(page?.data) || page.total === undefined || !Number.isSafeInteger(page.total) || page.total < 0) {
+        throw new BangumiApiError(`Bangumi returned invalid episode data for subject ${subjectId}`, 502, undefined, 'invalid-response');
       }
       return page;
     },
@@ -407,7 +417,7 @@ function mapSearchResult(subject: z.infer<typeof subjectDetails>): AnimeSearchSu
     id: subject.id,
     name: subject.name,
     nameCn: subject.name_cn ?? '',
-    airDate: subject.date ?? '',
+    airDate: bangumiPremiere(subject),
     eps: subject.eps ?? 0,
     image: images?.common || images?.medium || images?.small || images?.large || images?.grid || null,
     url: `https://bgm.tv/subject/${subject.id}`

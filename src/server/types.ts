@@ -74,6 +74,7 @@ export type UpcomingSeasonCatalog = {
   seasonKey: string;
   available: boolean;
   entries: Map<number, UpcomingSeasonCandidate>;
+  sourceCards?: Map<number, SeasonPreview>;
   previews?: SeasonPreview[];
   matching?: boolean;
   stale?: boolean;
@@ -228,7 +229,9 @@ export type BacklogData = {
 };
 
 export type WishlistData = {
-  items: Array<SubjectRow & { isCurrentSeason: boolean; isUpcoming: boolean }>;
+  items: Array<SubjectRow & {
+    isCurrentSeason: boolean; isUpcoming: boolean; premiereUnknown?: boolean; airTime?: string; premiereSeason?: string
+  }>;
   years: number[];
 };
 
@@ -274,7 +277,8 @@ export type BangumiSubjectCollection = {
     id: number;
     name: string;
     name_cn?: string;
-    date?: string;
+    date?: string | null;
+    air_date?: string | null;
     eps?: number;
     images?: {
       common?: string;
@@ -320,12 +324,14 @@ export type AnimeSearchSubject = {
   name: string;
   nameCn: string;
   airDate: string;
+  airTime?: string;
   eps: number;
   image: string | null;
   url: string;
 };
 
 export type AnimeSearchResult = AnimeSearchSubject & {
+  premiereSeason?: string;
   collectionType: BangumiCollectionType | null;
   watchAction: 'add' | 'start' | 'resume' | null;
   watchActionLabel: string;
@@ -431,6 +437,7 @@ export type SyncRepository = {
   listBroadcastOverrides(): Promise<BroadcastOverride[]>;
   listCollectionSnapshots(): Promise<CollectionSnapshot[]>;
   upsertCollectionSnapshot(snapshot: Omit<CollectionSnapshot, 'syncedAt'>): Promise<void>;
+  invalidateCollectionSnapshot(subjectId: number): Promise<void>;
   deleteCollectionSnapshot(subjectId: number): Promise<void>;
   listSubjectsByCollection(types: BangumiCollectionType[]): Promise<DashboardSubject[]>;
   getSubject(subjectId: number): Promise<SubjectRow | null>;

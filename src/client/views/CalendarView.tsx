@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 import CoverImage from '../CoverImage.js';
 import type { CalendarDay, CalendarSubject } from '../../server/types.js';
 import { compareAirTime, todayInShanghai, weekdayFromDate } from '../../shared/date.js';
@@ -31,15 +32,14 @@ export default function CalendarView({
   return (
     <section className="calendar-panel secondary-page" aria-label="每日放送" aria-busy={state.loading}>
       <header className="calendar-overview">
-        <div>
-
+        <div className="page-title">
           <h1>每日放送</h1>
-          <p>{formatShanghaiToday()} · 本周 {totalCount} 部，今日 {today?.items.length ?? 0} 部</p>
+          <span className="page-count">今日 {today?.items.length ?? 0} 部</span>
         </div>
-        <div className="calendar-overview-actions">
-          <span><strong><MotionValue value={today?.items.length ?? 0} /></strong> 今日放送</span>
-          <button type="button" className="secondary" onClick={() => void onRetry()} disabled={state.loading}>刷新</button>
-        </div>
+        <button type="button" className="secondary" onClick={() => void onRetry()} disabled={state.loading}>
+          <RefreshCw size={15} aria-hidden="true" />刷新
+        </button>
+        <p>{formatShanghaiToday()} · 本周 {totalCount} 部</p>
       </header>
 
       {state.error ? <div className="notice error calendar-notice" role="alert">{state.error}</div> : null}

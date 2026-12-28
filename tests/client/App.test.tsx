@@ -6,6 +6,7 @@ import App from '../../src/client/App.js';
 import type { AnimeSearchResult, BangumiCollectionType } from '../../src/server/types.js';
 
 afterEach(() => {
+  Reflect.deleteProperty(document, 'startViewTransition');
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -263,7 +264,7 @@ describe('App', () => {
     await waitFor(() => { expect(requests.get(1)).toBe(2); expect(requests.get(2)).toBe(2); });
   });
 
-  it('does not let an older SSE response overwrite newer progress', async () => {
+  it.each([false, true])('does not let an older SSE response overwrite newer progress (delayed transition: %s)', async deferred => {
     class FakeEventSource {
       static instance: FakeEventSource;
       onmessage: ((event: MessageEvent<string>) => void) | null = null;
@@ -287,11 +288,20 @@ describe('App', () => {
     }));
     render(<App />);
     await screen.findByText('第一集');
-    await act(async () => { FakeEventSource.instance.emit(); FakeEventSource.instance.emit(); });
+    await waitFor(() => expect(FakeEventSource.instance?.onmessage).toBeTypeOf('function'));
+    const transitions: Array<() => void> = [];
+    if (deferred) Object.defineProperty(document, 'startViewTransition', {
+      configurable: true, value: (update: () => void) => { transitions.push(update); }
+    });
+    await act(async () => { FakeEventSource.instance.emit(); });
+    if (deferred) await act(async () => pending[0](Response.json(dashboard)));
+    Reflect.deleteProperty(document, 'startViewTransition');
+    await act(async () => { FakeEventSource.instance.emit(); });
     expect(pending).toHaveLength(2);
     await act(async () => pending[1](Response.json({ ...dashboard, pendingEpisodes: [] })));
     expect(screen.queryByText('第一集')).not.toBeInTheDocument();
-    await act(async () => pending[0](Response.json(dashboard)));
+    if (deferred) act(() => { for (const update of transitions) update(); });
+    else await act(async () => pending[0](Response.json(dashboard)));
     expect(screen.queryByText('第一集')).not.toBeInTheDocument();
   });
 
@@ -331,7 +341,71 @@ describe('App', () => {
     expect(await screen.findByText(/没有找到.*不存在的动画/)).toBeInTheDocument();
   });
 
-  it('refreshes the active projection from SSE without resetting tab, search, or scroll', async () => {
+  it('prevents actions on old search results until the new transition commits', async () => {
+    const write = vi.fn(() => Response.json(runningSyncStatus()));
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') return write();
+      if (url === '/api/auth/status') return Response.json({ authenticated: true, username: 'sai' });
+      if (url === '/api/dashboard') return Response.json(dashboard);
+      if (url === '/api/backlog') return Response.json(emptyBacklog);
+      if (url === '/api/sync/status') return Response.json(completedSyncStatus());
+      if (url === '/api/search/anime?q=A') return Response.json({ results: [searchResult(501, null, 'add', '加入补番')] });
+      if (url === '/api/search/anime?q=B') return Response.json({ results: [searchResult(502, null, 'add', '加入补番')] });
+      throw new Error(`Unexpected request ${url}`);
+    }));
+    render(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: '搜索番剧' }));
+    const input = screen.getByLabelText('搜索动画');
+    await userEvent.type(input, 'A{Enter}');
+    const oldAction = await screen.findByRole('button', { name: '加入补番' });
+    let finish!: () => void;
+    Object.defineProperty(document, 'startViewTransition', {
+      configurable: true, value: (update: () => void) => { finish = update; }
+    });
+    await userEvent.clear(input);
+    await userEvent.type(input, 'B{Enter}');
+    expect(finish).toBeTypeOf('function');
+    await userEvent.click(oldAction);
+    act(finish);
+    expect(write).not.toHaveBeenCalled();
+    expect(screen.getByText('测试动画 502', { selector: 'strong' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '加入补番' })).toBeEnabled();
+  });
+
+  it('merges search updates received while a resume is in flight and restores rejected actions', async () => {
+    let emit!: () => void;
+    vi.stubGlobal('EventSource', class {
+      onmessage?: (event: MessageEvent<string>) => void;
+      constructor() {
+        emit = () => this.onmessage?.(new MessageEvent('message', {
+          data: JSON.stringify({ type: 'data', subjectIds: [455], scopes: ['search'] })
+        }));
+      }
+      close() {}
+    });
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const search = vi.fn(() => Response.json({ results: [searchResult(455, 4, 'resume', '恢复补番')] }));
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/auth/status') return Response.json({ authenticated: true, username: 'sai' });
+      if (url === '/api/dashboard') return Response.json(dashboard);
+      if (url === '/api/backlog') return Response.json(emptyBacklog);
+      if (url === '/api/search/anime?q=A') return search();
+      if (url === '/api/subjects/455/resume') return pending;
+      throw new Error(`Unexpected request ${url}`);
+    }));
+    render(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: '搜索番剧' }));
+    await userEvent.type(screen.getByLabelText('搜索动画'), 'A{Enter}');
+    await userEvent.click(await screen.findByRole('button', { name: '恢复补番' }));
+    act(() => { emit(); emit(); });
+    expect(search).toHaveBeenCalledOnce();
+    await act(async () => finish(new Response(null, { status: 204 })));
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: '恢复补番' })).toBeEnabled();
+  });
+
+  it.each(['补番', '今日'])('refreshes the active %s search from SSE without resetting tab, search, or scroll', async view => {
     class FakeEventSource {
       static instance: FakeEventSource | null = null;
       onmessage: ((event: MessageEvent<string>) => void) | null = null;
@@ -369,7 +443,8 @@ describe('App', () => {
     }));
 
     render(<App />);
-    await userEvent.click(await screen.findByRole('tab', { name: '补番' }));
+    if (view === '补番') await userEvent.click(await screen.findByRole('tab', { name: '补番' }));
+    else await userEvent.click(await screen.findByRole('button', { name: '搜索番剧' }));
     const input = await screen.findByPlaceholderText('番名、中文名或原名');
     await userEvent.type(input, 'test');
     await userEvent.click(screen.getByRole('button', { name: '搜索' }));
@@ -384,9 +459,15 @@ describe('App', () => {
     await waitFor(() => expect(searchRequests).toBe(before.searchRequests + 1));
     expect(dashboardRequests).toBe(before.dashboardRequests + 1);
     expect(backlogRequests).toBe(before.backlogRequests + 1);
-    expect(screen.getByRole('tab', { name: '补番' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: view })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByPlaceholderText('番名、中文名或原名')).toHaveValue('test');
     expect(document.documentElement.scrollTop).toBe(240);
+    if (view === '今日') {
+      await act(async () => FakeEventSource.instance?.emit({ type: 'data', subjectIds: [], scopes: ['dashboard'] }));
+      expect(dashboardRequests).toBe(before.dashboardRequests + 2);
+      expect(backlogRequests).toBe(before.backlogRequests + 1);
+      expect(searchRequests).toBe(before.searchRequests + 1);
+    }
   });
 
   it('opens today with seasonal episodes and automatic recent viewing, without backlog tasks', async () => {
@@ -835,6 +916,12 @@ describe('App', () => {
     expect(more).toHaveFocus();
     expect(more).toHaveAttribute('aria-current', 'page');
     expect(more).toHaveTextContent('搁置');
+
+    const home = screen.getByRole('button', { name: '返回今日' });
+    expect(home.textContent).toBe('');
+    expect(within(home).getByAltText('')).toHaveAttribute('src', '/planner.svg');
+    await userEvent.click(home);
+    expect(screen.getByRole('tab', { name: '今日' })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('loads RSS only after opening a title and supports updating the rule and choosing a download', async () => {
@@ -1501,7 +1588,9 @@ describe('App', () => {
     await userEvent.click(await screen.findByRole('tab', { name: '补番' }));
     await userEvent.type(await screen.findByLabelText('搜索动画'), '测试');
     await userEvent.click(screen.getByRole('button', { name: '搜索' }));
-    expect(await screen.findAllByText('测试动画')).toHaveLength(2);
+    expect(await screen.findByText('测试动画')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '测试动画' })).toHaveAttribute('href', 'https://bgm.tv/subject/456');
+    expect(screen.getByText(/2024-01-01 · 12 集/)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: '加入补番' }));
 
@@ -1517,10 +1606,11 @@ describe('App', () => {
 
     expect(await screen.findByRole('button', { name: '同步中' })).toBeDisabled();
     await waitFor(() => expect(dashboardRequests).toBe(2));
-    expect(screen.getAllByText('测试动画')).toHaveLength(2);
+    expect(screen.getByText('测试动画')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '测试动画' })).toHaveAttribute('href', 'https://bgm.tv/subject/456');
   });
 
-  it('restores a search action when its queued Bangumi write fails', async () => {
+  it.each(['补番', '搜索番剧'])('restores a search action in %s when its queued Bangumi write fails', async entry => {
     let statusRequests = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
@@ -1552,7 +1642,7 @@ describe('App', () => {
 
     render(<App />);
 
-    await userEvent.click(await screen.findByRole('tab', { name: '补番' }));
+    await userEvent.click(await screen.findByRole(entry === '补番' ? 'tab' : 'button', { name: entry }));
     await userEvent.type(await screen.findByLabelText('搜索动画'), '测试');
     await userEvent.click(screen.getByRole('button', { name: '搜索' }));
     await userEvent.click(await screen.findByRole('button', { name: '加入补番' }));
@@ -1747,7 +1837,7 @@ describe('App', () => {
     expect(screen.getAllByRole('button', { name: '已在看' })).toHaveLength(8);
   });
 
-  it('keeps the search state when a collection transition fails', async () => {
+  it.each([false, true])('keeps the search state when a collection transition fails (deferred transitions: %s)', async deferred => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
       if (url === '/api/auth/status') {
@@ -1769,9 +1859,15 @@ describe('App', () => {
     await userEvent.click(await screen.findByRole('tab', { name: '补番' }));
     await userEvent.type(await screen.findByLabelText('搜索动画'), '测试');
     await userEvent.click(screen.getByRole('button', { name: '搜索' }));
+    const transitions: Array<() => void> = [];
+    if (deferred) Object.defineProperty(document, 'startViewTransition', {
+      configurable: true, value: (update: () => void) => { transitions.push(update); }
+    });
     await userEvent.click(await screen.findByRole('button', { name: '恢复补番' }));
 
     expect(await screen.findByText('Bangumi write failed')).toBeInTheDocument();
+    act(() => { for (const update of transitions) update(); });
+    expect(screen.getByText('Bangumi write failed')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '恢复补番' })).toBeEnabled();
     expect(screen.queryByRole('button', { name: '已在看' })).not.toBeInTheDocument();
   });
@@ -2039,6 +2135,17 @@ describe('remote connection recovery', () => {
     const count = fetchMock.mock.calls.filter(([url]) => url === '/api/auth/status').length;
     await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
     expect(fetchMock.mock.calls.filter(([url]) => url === '/api/auth/status')).toHaveLength(count);
+  });
+
+  it('lets keyboard users enter and dismiss connection settings from the header', async () => {
+    server();
+    render(<App />);
+    const trigger = await screen.findByRole('button', { name: 'Bangumi 连接设置' });
+    await userEvent.click(trigger);
+    expect(screen.getByRole('button', { name: '关闭连接设置' })).toHaveFocus();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('region', { name: 'Bangumi 连接' })).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
   });
 
   it('allows updating the credential in the current browser while the old session is still active', async () => {

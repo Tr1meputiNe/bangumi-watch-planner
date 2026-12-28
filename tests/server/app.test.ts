@@ -152,12 +152,16 @@ describe('HTTP API', () => {
     const app = testApp({ saveBroadcastOverride, deleteBroadcastOverride });
     const headers = { 'x-bwp-token': 'test-token', 'content-type': 'application/json' };
 
-    const invalid = await app.inject({
-      method: 'PUT',
-      url: '/api/broadcast-overrides/456',
-      headers,
-      payload: { airDate: '2026-02-30', airTime: '25:00', dateShiftDays: 1.5 }
-    });
+    for (const invalid of [
+      { airDate: '2026-02-30' }, { airDate: 123 }, { airTime: '25:00' }, { airTime: ['01:30'] }, { dateShiftDays: 1.5 }
+    ]) {
+      const response = await app.inject({
+        method: 'PUT', url: '/api/broadcast-overrides/456', headers,
+        payload: { airDate: '2026-07-19', airTime: '01:30', dateShiftDays: 1, ...invalid }
+      });
+      expect(response.statusCode).toBe(400);
+    }
+    expect(saveBroadcastOverride).not.toHaveBeenCalled();
     const saved = await app.inject({
       method: 'PUT',
       url: '/api/broadcast-overrides/456',
@@ -170,7 +174,6 @@ describe('HTTP API', () => {
       headers: { 'x-bwp-token': 'test-token' }
     });
 
-    expect(invalid.statusCode).toBe(400);
     expect(saved.statusCode).toBe(204);
     expect(removed.statusCode).toBe(204);
     expect(saveBroadcastOverride).toHaveBeenCalledWith({

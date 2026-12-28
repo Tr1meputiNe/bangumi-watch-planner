@@ -328,6 +328,42 @@ describe('Bangumi client', () => {
     expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get('Authorization'))).toEqual(['Bearer old', 'Bearer new']);
   });
 
+  it('accepts null data only on empty subject collection pages', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ total: 0, data: null }))
+      .mockResolvedValueOnce(Response.json({ total: 1, data: null }));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    await expect(client.getAnimeCollections('sai', 4, 50, 0)).resolves.toEqual({ total: 0, data: [] });
+    await expect(client.getAnimeCollections('sai', 1, 50, 0)).rejects.toMatchObject({ kind: 'invalid-response' });
+  });
+
+  it('accepts omitted data only when the page explicitly states that nothing is collected', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ total: 0, limit: 0 }))
+      .mockResolvedValueOnce(Response.json({ total: 0 }))
+      .mockResolvedValueOnce(Response.json({ data: [] }));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    await expect(client.getAnimeCollections('sai', 1, 50, 0)).resolves.toMatchObject({ total: 0, data: [] });
+    await expect(client.getSubjectEpisodes(501)).resolves.toEqual({ total: 0, data: [] });
+    await expect(client.getAnimeCollections('sai', 1, 50, 0)).rejects.toMatchObject({ kind: 'invalid-response' });
+  });
+
+  it('only treats an HTTP 404 as a removed collection', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json(null))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    await expect(client.getSubjectCollection!(501)).rejects.toMatchObject({ kind: 'invalid-response' });
+    await expect(client.getSubjectCollection!(501)).rejects.toMatchObject({ kind: 'invalid-response' });
+    await expect(client.getSubjectCollection!(501)).resolves.toBeNull();
+  });
+
+  it('rejects an empty episode page without a confirmed total', async () => {
+    const client = createBangumiClient({
+      fetch: async () => Response.json({ data: [] }), getAccessToken: async () => 'token', userAgent: 'test'
+    });
+    await expect(client.getSubjectEpisodes(501)).rejects.toMatchObject({ kind: 'invalid-response' });
+  });
+
   it('normalizes Bangumi null data for an empty episode collection', async () => {
     const client = createBangumiClient({
       fetch: vi.fn(async () => Response.json({ total: 0, data: null })),
@@ -739,6 +775,24 @@ describe('Bangumi client', () => {
       image: 'cover.jpg', url: 'https://bgm.tv/subject/789'
     });
     expect(fetch).toHaveBeenCalledExactlyOnceWith('https://api.bgm.tv/v0/subjects/789', expect.any(Object));
+  });
+
+  it('uses a valid air date or a labelled premiere when the date field is empty without inventing days', async () => {
+    const results = [
+      { id: 1, date: null, air_date: '2027-01-04' },
+      { id: 2, date: null, infobox: [{ key: '放送开始', value: '2027年1月5日' }] },
+      { id: 3, date: '2027-02-29', infobox: [{ key: '放送结束', value: '2027年3月31日' }] },
+      { id: 4, date: '2027-01-06', infobox: [{ key: '放送开始', value: '2027年1月5日' }] },
+      { id: 5, date: null, infobox: [{ key: '播放开始', value: '2027年4月' }] },
+      { id: 6, date: '2027-00-00' }
+    ].map(row => ({ ...row, type: 2, name: '新番' }));
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ data: results }))
+      .mockResolvedValueOnce(Response.json(results[1]));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    expect((await client.searchAnimeSubjects('新番')).map(hit => hit.airDate))
+      .toEqual(['2027-01-04', '2027-01-05', '', '2027-01-06', '2027-04', '2027']);
+    expect((await client.getAnimeSubject!(2)).airDate).toBe('2027-01-05');
   });
 
   it('accepts the null date from /v0/subjects/523664 and revalidates on each lookup', async () => {

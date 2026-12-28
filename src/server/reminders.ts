@@ -1,15 +1,27 @@
 import type { BacklogTaskRow, EpisodeRow } from './types.js';
-import { compareAirTime, isValidDate, todayInShanghai } from '../shared/date.js';
+import { compareAirTime, isValidAirTime, isValidDate, todayInShanghai } from '../shared/date.js';
 
-export function buildReminderCandidates(episodes: EpisodeRow[], today = todayInShanghai()): EpisodeRow[] {
-  return episodes
+export function buildReminderCandidates(episodes: EpisodeRow[], now: Date | string = new Date()): EpisodeRow[] {
+  // A date-only request covers the entire Shanghai day.
+  const cutoff = typeof now === 'string' ? new Date(`${now}T23:59:59+08:00`) : now;
+  return buildReminderSchedule(episodes, cutoff).pendingEpisodes;
+}
+
+export function buildReminderSchedule(episodes: EpisodeRow[], now: Date) {
+  let nextReminderAt = Infinity;
+  const pendingEpisodes = episodes
     .filter((episode) => {
       if (episode.episodeType !== 0) return false;
       if (episode.collectionType === 2) return false;
       if (episode.dismissedAt) return false;
-      if (episode.snoozedUntil && isValidDateString(episode.snoozedUntil) && episode.snoozedUntil > today) return false;
       if (!isValidDateString(episode.airdate)) return false;
-      return episode.airdate <= today;
+      const { airdate, airTime, snoozedUntil } = episode;
+      const snoozed = snoozedUntil && isValidDateString(snoozedUntil) && snoozedUntil > airdate;
+      const time = !snoozed && isValidAirTime(airTime) ? airTime : '00:00';
+      const due = Date.parse(`${snoozed ? snoozedUntil : airdate}T${time}:00+08:00`);
+      if (due <= now.getTime()) return true;
+      nextReminderAt = Math.min(nextReminderAt, due);
+      return false;
     })
     .sort((a: EpisodeRow, b: EpisodeRow) => {
       const byDate = a.airdate.localeCompare(b.airdate);
@@ -20,6 +32,7 @@ export function buildReminderCandidates(episodes: EpisodeRow[], today = todayInS
       if (bySubject !== 0) return bySubject;
       return a.sort - b.sort;
     });
+  return { pendingEpisodes, nextReminderAt };
 }
 
 export function isValidDateString(value: string): boolean {

@@ -48,7 +48,7 @@ describe('UpcomingSeasonView', () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json(data)));
     render(<UpcomingSeasonView disabled={false} refreshVersion={0} onSyncStarted={vi.fn()} onError={vi.fn()} />);
 
-    expect(await screen.findByText('首播 10月5日 · 时间待定')).toBeInTheDocument();
+    expect(await screen.findByText('首播 10月5日')).toBeInTheDocument();
   });
 
   it('offers retry after a failed initial request without claiming the list is empty', async () => {

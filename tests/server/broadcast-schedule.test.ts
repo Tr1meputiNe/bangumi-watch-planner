@@ -90,6 +90,9 @@ describe('broadcast schedule', () => {
     };
     const catalog = await fetchYucUpcomingCatalog(fetcher, 'test', '2027Q1');
     expect([...catalog.entries.keys()]).toEqual([92]);
+    expect(catalog.entries.get(92)).toMatchObject({
+      normalPremiereDate: '2026-12-31', airWeekday: 4, airTime: '20:00'
+    });
     expect(catalog.available).toBe(true);
   });
 
@@ -224,10 +227,54 @@ describe('broadcast schedule', () => {
       image: '501.jpg',
       seasonKey: '2026Q4',
       sourceType: '原创',
-      normalPremiereDate: '',
-      airTime: '',
-      airWeekday: null
+      normalPremiereDate: '2026-10-03',
+      airTime: '20:00',
+      airWeekday: 6
     }]);
+  });
+
+  it.each(['2026-10-12', '2026-10-12T00:00:00.000Z', '2026-10-12T21:00:00'])(
+    'keeps the day without inventing a Shanghai clock from %s', (begin) => {
+      const item = dataItem(501, 'Upcoming One', ['新番一'], begin);
+      const catalog = parseYucUpcomingSeason(upcomingCard, '2026Q4', { items: [{ ...item, broadcast: undefined }] });
+      expect(catalog.entries.get(501)).toMatchObject({
+        normalPremiereDate: '2026-10-12', airWeekday: 1, airTime: ''
+      });
+    }
+  );
+
+  it('takes the Shanghai premiere day from begin and the regular clock from broadcast', () => {
+    const item = dataItem(501, 'Upcoming One', ['新番一'], '2026-10-12T16:15:00Z');
+    item.broadcast = 'R/2026-10-20T02:30:00+09:00/P7D';
+    const catalog = parseYucUpcomingSeason(upcomingCard, '2026Q4', { items: [item] });
+    expect(catalog.entries.get(501)).toMatchObject({
+      normalPremiereDate: '2026-10-13', airWeekday: 2, airTime: '01:30'
+    });
+  });
+
+  it('does not guess the first weekday of the quarter or roll an already converted day forward twice', () => {
+    const quarter = yucPage([{ weekday: '周一', time: '25:30', title: '新番一', jp: 'Upcoming One', cover: '501.jpg' }]);
+    const preview = parseYucUpcomingSeason('', '2026Q4', {}, quarter);
+    expect(preview.previews?.[0]).toMatchObject({ normalPremiereDate: '', airWeekday: null, airTime: '01:30' });
+    const item = dataItem(501, 'Upcoming One', ['新番一'], '2026-10-12T17:00:00Z');
+    const catalog = parseYucUpcomingSeason('', '2026Q4', { items: [item] }, quarter);
+    expect(catalog.entries.get(501)).toMatchObject({
+      normalPremiereDate: '2026-10-13', airWeekday: 2, airTime: '01:30'
+    });
+  });
+
+  it('skips old, invalid and ambiguous namesakes for new entries in both the preview and the weekly schedule', () => {
+    const quarter = yucPage([{ weekday: '周一', time: '21:00', title: '新番一', jp: 'Upcoming One', cover: '501.jpg', premiere: '10/5周一' }]);
+    const old = dataItem(500, 'Upcoming One', ['新番一'], '2013-10-07T13:00:00Z');
+    const invalid = dataItem(501, 'Upcoming One', ['新番一'], '2026-11-31T13:00:00Z');
+    const first = dataItem(502, 'Upcoming One', ['新番一'], '2026-10-05T13:00:00Z');
+    const second = dataItem(503, 'Other', ['新番一'], '2026-10-12T13:00:00Z');
+    for (const items of [[old], [invalid], [first, second], [second, first]]) {
+      expect(parseYucUpcomingSeason('', '2026Q4', { items }, quarter).entries.size).toBe(0);
+      expect(parseYucWikiSeason(quarter, '2026Q4', { items }).entries.size).toBe(0);
+    }
+    const early = dataItem(504, 'Upcoming One', ['新番一'], '2026-09-28T13:00:00Z');
+    expect([...parseYucWikiSeason(quarter, '2026Q4', { items: [old, early] }).entries.keys()]).toEqual([504]);
   });
 
   it('prefers an exact index match over an unrelated title and never guesses between namesakes', () => {
@@ -301,6 +348,26 @@ describe('broadcast schedule', () => {
     ]));
 
     expect(catalog.entries.get(571784)?.normalPremiereDate).toBe('2026-07-09');
+  });
+
+  it('does not replace the normal premiere with a Yuc date labelled as an advance release', () => {
+    const quarter = yucPage([{ weekday: '周一', time: '21:00', title: '新番一', jp: 'Upcoming One', cover: '501.jpg', premiere: '9/28先行放送' }]);
+    const data = bangumiData([dataItem(501, 'Upcoming One', ['新番一'], '2026-10-12T13:00:00Z')]);
+    expect(parseYucUpcomingSeason('', '2026Q4', data, quarter).entries.get(501)?.normalPremiereDate).toBe('2026-10-12');
+    expect(parseYucWikiSeason(quarter, '2026Q4', data).entries.get(501)?.normalPremiereDate).toBe('2026-10-12');
+  });
+
+  it('retains an explicit index schedule when the weekly entry and the matched data only supply a date', async () => {
+    const fetcher: typeof fetch = async (url) => {
+      if (String(url).includes('unpkg.com')) return Response.json(bangumiData([dataItem(501, 'Upcoming One', ['新番一'], '2026-10-12')]));
+      if (String(url).includes('202610')) return new Response(yucPage([
+        { weekday: '周一', title: '新番一', jp: 'Upcoming One', cover: '501.jpg', premiere: '10/12周一' }
+      ]));
+      if (String(url).includes('index/')) return new Response('<li id="item_501">2026年10月12日星期一22:00</li>');
+      return new Response('', { status: 404 });
+    };
+    const catalog = await fetchBroadcastCatalog(fetcher, 'test', new Date('2026-10-26T04:00:00Z'));
+    expect(catalog.schedules.get(501)).toMatchObject({ airDate: '2026-10-12', airTime: '21:00', source: 'Bangumi Index' });
   });
 
   it('keeps completed Yuc entries and labels their missing time as a Bangumi Data fallback', () => {
