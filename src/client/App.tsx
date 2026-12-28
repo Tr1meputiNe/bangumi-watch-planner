@@ -536,11 +536,10 @@ export default function App() {
         <button type="button" className="brand-lockup" aria-label="返回今日" onClick={() => selectView('today')}>
           <img className="brand-mark" src="/planner.svg" alt="" width="44" height="44" />
         </button>
+        <button ref={searchButton} type="button" className="search-trigger" aria-label="搜索番剧" aria-keyshortcuts="/" aria-haspopup="dialog" onClick={() => setSearchOpen(true)}>
+          <Search size={18} aria-hidden="true" /><span>搜索番剧</span><kbd>/</kbd>
+        </button>
         <div className="topbar-actions">
-          <button ref={searchButton} type="button" className="search-trigger" aria-label="搜索番剧" aria-keyshortcuts="/" aria-haspopup="dialog" onClick={() => setSearchOpen(true)}>
-            <Search size={18} aria-hidden="true" /><span>搜索番剧</span><kbd>/</kbd>
-          </button>
-          <span className="toolbar-divider" />
           <button type="button" className="theme-trigger" aria-label="切换明暗主题" title={dark ? '使用浅色主题' : '使用深色主题'} aria-pressed={dark} onClick={toggleTheme}>
             {dark ? <Sun size={20} aria-hidden="true" /> : <Moon size={20} aria-hidden="true" />}
           </button>

@@ -89,11 +89,12 @@
   position: sticky;
   top: 0;
   z-index: 15;
-  display: flex;
+  display: grid;
+  grid-template-columns: var(--rail) minmax(0, 1fr) auto;
+  gap: var(--gutter);
   align-items: center;
-  justify-content: space-between;
   height: calc(var(--mast) + 1px);
-  padding-inline: calc((var(--rail) - 44px) / 2) var(--gutter);
+  padding-inline-end: var(--gutter);
   border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
@@ -105,6 +106,7 @@
   color: var(--muted);
 }
 .topbar .brand-lockup {
+  justify-self: center;
   width: 44px;
   -webkit-tap-highlight-color: transparent;
 }
@@ -114,20 +116,20 @@
 }
 .topbar-actions { display: flex; align-items: center; gap: var(--gap); }
 .topbar-actions button { min-height: 44px; width: 44px; }
-.topbar-actions .search-trigger {
+.topbar .search-trigger {
   justify-content: flex-start;
-  width: clamp(190px, 18vw, 280px);
-  padding-inline: 12px;
+  width: 100%;
+  max-width: clamp(260px, 28vw, 400px);
+  padding-inline: 14px;
   font-weight: 400;
-  border: 1px solid var(--line);
+  border: 1px solid transparent;
   background: var(--surface-soft);
-  border-color: transparent;
 }
+.topbar .search-trigger:hover { border-color: var(--line); color: var(--ink); }
+.search-trigger span { overflow: hidden; text-overflow: ellipsis; }
 .search-trigger kbd { margin-left: auto; padding: 2px 7px; font: 12px var(--heading); border: 1px solid var(--line); border-radius: 4px; background: var(--surface); }
-.toolbar-divider { height: 22px; width: 1px; background: var(--line); }
 .topbar-actions .sync-trigger { width: auto; padding-inline: 12px; background: var(--blush); color: var(--rose); }
 .topbar-actions button:enabled:hover, .app-sidebar button:hover { background: var(--faint); color: var(--ink); }
-.topbar-actions .search-trigger:hover { border-color: var(--line); }
 .topbar-actions .sync-trigger:enabled:hover { background: var(--color-accent-hover-soft); color: var(--rose); }
 .topbar-actions .account-connection[aria-expanded=true] { box-shadow: inset 0 0 0 2px var(--rose); }
 .topbar .account-connection span {
@@ -207,7 +209,6 @@
 }
 @media (max-width: 970px) {
   :root { --gutter: 20px; --rail: 76px; --gap: 8px; }
-  .topbar-actions .search-trigger { width: 160px; }
   .app-sidebar { padding-inline: 6px; }
   .app-sidebar button svg { width: 20px; height: 20px; }
 }
@@ -220,17 +221,19 @@
   :root { --gutter: 16px; --mast: 60px; --gap: 11px; --rail: 0px; scroll-padding-block-end: calc(74px + env(safe-area-inset-bottom)); }
   .app-shell { grid-template-columns: minmax(0, 1fr); }
   .app-content { padding-block: 20px calc(90px + env(safe-area-inset-bottom)); }
-  .topbar { padding-inline: var(--gutter) 10px; gap: 4px; }
+  .topbar {
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+    padding-inline: calc(var(--gutter) - 4px) 10px;
+    gap: 8px;
+  }
   .brand-mark { width: 36px; height: 36px; }
+  .topbar .search-trigger { max-width: none; padding-inline: 10px; gap: 6px; }
   .topbar-actions { gap: 0; }
-  .toolbar-divider, .search-trigger kbd, .search-trigger span, .sync-trigger span { display: none; }
-  .topbar-actions button, .topbar-actions .search-trigger, .topbar-actions .sync-trigger {
+  .search-trigger kbd, .sync-trigger span { display: none; }
+  .topbar-actions .sync-trigger {
     width: 44px;
-    min-height: 44px;
     padding: 0;
     background: transparent;
-    border: none;
-    justify-content: center;
   }
   .topbar-actions button svg { width: 19px; height: 19px; }
   .topbar .account-connection span { width: 30px; height: 30px; font-size: 14px; }
@@ -263,5 +266,5 @@
 @media (max-width: 374px) {
   :root { --gutter: 12px; --gap: 8px; }
   .brand-mark { width: 32px; height: 32px; }
-  .topbar-actions button, .topbar-actions .search-trigger, .topbar-actions .sync-trigger { width: 40px; }
+  .topbar-actions button, .topbar-actions .sync-trigger { width: 40px; }
 }
