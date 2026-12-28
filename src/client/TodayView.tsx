@@ -242,7 +242,7 @@ export default function TodayView({ dashboard, backlog, backlogError, onRetryBac
             </header>
             {menuError && <p role="alert">{menuError}</p>}
             {media.available && <button type="button" onClick={() => { setMenu(null); media.manage(menu.subjectId); }}>
-              <HardDrive size={17} />本地文件与下载</button>}
+              <HardDrive size={17} />{media.canManage === false ? '本地文件' : '本地文件与下载'}</button>}
             {!menu.recent && (['明天再看', '忽略'] as const).map((action) =>
               <button type="button" key={action} disabled={locked} aria-busy={busy?.action === action}
                 onClick={() => void submit(menu, action)}>
@@ -345,7 +345,7 @@ function TodayCard({ batch, large, index, media, disabled, markingId, onMark, on
             {file?.ready && <button type="button" className="today-play" onClick={() => media.play(file)}>
               {play}外部播放</button>}
             {mark}
-            {media.available ? <button type="button" onClick={() => media.manage(card.subjectId, !file)}>
+            {media.available && (file || media.canManage !== false) ? <button type="button" onClick={() => media.manage(card.subjectId, !file)}>
               {file ? <HardDrive size={16} /> : <Rss size={16} />}{file ? (ready ? '本地文件' : '查看进度') : '下载与订阅'}</button>
               : <a href={card.url} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开 Bangumi</a>}
           </div>}

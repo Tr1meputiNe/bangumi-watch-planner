@@ -317,7 +317,8 @@ function SubjectProgressPanel({ subject, panelId, closing, disabled, busyAction,
             <Play size={16} />外部播放第 {file.episode} 集
           </button>}
           <button type="button" className="secondary" onClick={() => media.manage(subject.id)}>
-            <HardDrive size={16} />{file && !file.ready ? '下载中 ' + Math.floor(file.progress * 100) + '%' : '下载与本地文件'}
+            <HardDrive size={16} />{media.canManage === false ? '本地文件' :
+              file && !file.ready ? '下载中 ' + Math.floor(file.progress * 100) + '%' : '下载与本地文件'}
           </button>
         </div>}
         {episodes.length > 0 || subject.eps > 0 ? (

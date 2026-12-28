@@ -133,7 +133,9 @@ function ZFuseConnection({ showLaunch = true }: { showLaunch?: boolean }) {
 }
 
 function MediaDownloads({ subjectId, initialOpen = false }: { subjectId: number; initialOpen?: boolean }) {
+  const { canManage } = useMedia();
   const [open, setOpen] = useState(initialOpen);
+  if (canManage === false) return null;
   return <div className="media-downloads">
     <button className="secondary" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
       <Download size={16} />下载与订阅<ChevronDown size={15} />
@@ -146,7 +148,7 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
   error: string;
   setExpanded(ids: number[]): void;
 }) {
-  const { available, online, files, play, refresh } = useMedia();
+  const { available, online, files, play, refresh, canManage = true } = useMedia();
   const items = subjectId ? files.filter(file => file.subjectId === subjectId) : files;
   const series = groupEpisodes(items, file => file.episode);
   const ready = subjectId ? series[0]?.filter(file => file.ready) ?? [] : [];
@@ -156,7 +158,7 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
   const [failed, setFailed] = useState('');
 
   async function remove() {
-    if (!selected || busy) return;
+    if (!canManage || !selected || busy) return;
     setBusy(true);
     setFailed('');
     let count = 0;
@@ -188,8 +190,8 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
       </div>
       {file.ready ? <div className="media-actions">
         <button type="button" onClick={() => play(file)} aria-label={'播放' + label(file)}><Play size={15} />播放</button>
-        <button type="button" className="ghost" aria-label={'移除' + label(file)}
-          onClick={() => { setSelected([file]); setNotice(''); setFailed(''); }}><Trash2 size={16} /></button>
+        {canManage && <button type="button" className="ghost" aria-label={'移除' + label(file)}
+          onClick={() => { setSelected([file]); setNotice(''); setFailed(''); }}><Trash2 size={16} /></button>}
       </div> : <progress aria-label={label(file) + '下载进度'} value={file.progress} max="1" />}
     </article>;
   }
@@ -197,7 +199,7 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
   return <div className="media-body">
     {error && <p role="alert">{error}</p>}
     {failed && <p role="alert">{failed}</p>}
-    {selected ? <div className="media-confirm">
+    {canManage && selected ? <div className="media-confirm">
       <h3>移到 Mac 废纸篓？</h3>
       {selected.length > 1 && <p>共 {selected.length} 个文件 · {bytes(selected.reduce((sum, f) => sum + f.size, 0))}</p>}
       <div className="media-selection">
@@ -217,10 +219,10 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
         <button type="button" className="ghost" onClick={() => void refresh()}><RefreshCw size={15} />刷新</button>
       </div>
       {available && subjectId && <MediaDownloads subjectId={subjectId} initialOpen={showDownloads} />}
-      {available && <ZFuseConnection />}
-      {available && !online && <p className="media-caption">qBittorrent 未连接，下载进度暂时不可用。</p>}
+      {available && canManage && <ZFuseConnection />}
+      {available && canManage && !online && <p className="media-caption">qBittorrent 未连接，下载进度暂时不可用。</p>}
       {notice && <p role="status">{notice}</p>}
-      {available && !items.length && <p className="media-empty">暂无本地文件。下载完成后可用外部播放器打开。</p>}
+      {available && !items.length && <p className="media-empty">{canManage ? '暂无本地文件。下载完成后可用外部播放器打开。' : '暂无可播放的本地文件。'}</p>}
       {series.map(group => {
         if (subjectId) return group.map(file => renderFile(file, true));
         const { subjectId: id, title } = group[0];
@@ -245,7 +247,7 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
           {open && group.map(file => renderFile(file, true))}
         </section>;
       })}
-      {available && online && subjectId && ready.length > 1 && (
+      {available && canManage && online && subjectId && ready.length > 1 && (
         <button className="ghost" type="button" onClick={() => { setSelected(ready); setNotice(''); setFailed(''); }}>
           <Trash2 size={16} />移除本番已完成的 {ready.length} 个文件
         </button>
@@ -254,13 +256,17 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
   </div>;
 }
 
+function isAppleMobile() {
+  return /iPhone|iPad|iPod/i.test(navigator.userAgent)
+    || (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+}
+
 function ExternalPlayback({ file, onWatched }: { file: MediaFile; onWatched(): Promise<void> }) {
-  const { webdav, refresh } = useMedia();
+  const { webdav, refresh, canManage = true } = useMedia();
   const [watched, setWatched] = useState(file.watched);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState('');
-  const useWebDav = webdav && (/iPhone|iPad|iPod/i.test(navigator.userAgent)
-    || (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
+  const useWebDav = canManage && webdav && isAppleMobile();
 
   async function toggleWatched() {
     if (busy) return;
@@ -286,9 +292,9 @@ function ExternalPlayback({ file, onWatched }: { file: MediaFile; onWatched(): P
       <ZFuseConnection showLaunch={false} />
     </> : <PlaybackLinks file={file} />}
     <div className="media-summary media-handoff-footer">
-      <a className="media-link" href={mediaUrl(file.id) + '?download=1'} download={file.filename}>
+      {canManage && <a className="media-link" href={mediaUrl(file.id) + '?download=1'} download={file.filename}>
         <Download size={16} />保存原文件<span className="media-caption">{bytes(file.size)}</span>
-      </a>
+      </a>}
       <button type="button" className="ghost" disabled={busy} aria-busy={busy} onClick={() => void toggleWatched()}>
         <Check size={15} />{watched ? '取消已看' : '已看'}
       </button>
@@ -347,6 +353,7 @@ function PlaybackLinks({ file }: { file: MediaFile }) {
   }
 
   const windows = /Windows/i.test(navigator.userAgent);
+  const mobile = isAppleMobile() || /Android/i.test(navigator.userAgent);
   const iina = 'iina://weblink?url=' + encodeURIComponent(url);
   const pot = 'potplayer://' + url;
   return <>
@@ -355,13 +362,16 @@ function PlaybackLinks({ file }: { file: MediaFile }) {
       <button type="button" aria-pressed={series} onClick={() => select(true)}>整番连播</button>
     </div>}
     {url ? <>
-      <a className="button-link" href={windows ? pot : iina} rel="noreferrer">
+      {mobile ? !series && <a className="button-link" href={url} target="_blank" rel="noreferrer">
+        <Play size={17} />在浏览器中打开
+      </a> : <a className="button-link" href={windows ? pot : iina} rel="noreferrer">
         <ExternalLink size={17} />用 {windows ? 'PotPlayer' : 'IINA'} 打开
-      </a>
+      </a>}
       <div className="media-actions">
-        <a className="media-link" href={windows ? iina : pot} rel="noreferrer">{windows ? 'IINA' : 'PotPlayer'}</a>
+        {!mobile && <a className="media-link" href={windows ? iina : pot} rel="noreferrer">{windows ? 'IINA' : 'PotPlayer'}</a>}
         <button type="button" className="ghost" onClick={() => void copy()}><Copy size={15} />复制临时链接</button>
       </div>
+      {mobile && <p className="media-caption">整番连播或浏览器不支持 MKV 等格式时，请复制链接到外部播放器。</p>}
       {manualCopy && <input readOnly autoFocus value={url} aria-label="临时播放链接" onFocus={event => event.currentTarget.select()} />}
       <p className="media-caption">{series && '按集号依次播放已下载的原片。'}链接仅限当前设备，4 小时内有效。</p>
       {copyStatus && <p role="status">{copyStatus}</p>}

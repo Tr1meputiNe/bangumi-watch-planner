@@ -7,6 +7,7 @@ import type { BacklogData, DashboardData, DashboardSubject, EpisodeRow } from '.
 
 const media = vi.hoisted(() => ({
   available: false,
+  canManage: undefined as boolean | undefined,
   files: [] as Array<{ subjectId: number; episodeId: number; title: string; episode: number; ready: boolean; progress: number; watched: boolean }>,
   find(subjectId: number, episodeId: number) {
     return media.files.find((file) => file.subjectId === subjectId && file.episodeId === episodeId);
@@ -38,9 +39,26 @@ const backlog: BacklogData = {
 };
 const props = { dashboard, disabled: false, onChanged: vi.fn(async () => {}), onError: vi.fn() };
 
-afterEach(() => { media.available = false; media.files = []; vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
+afterEach(() => { media.available = false; media.canManage = undefined; media.files = []; vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 describe('WatchingView', () => {
+  it('offers local playback without subscription controls on Today and Watching', async () => {
+    media.available = true;
+    media.canManage = false;
+    const file = { subjectId: 1, episodeId: 11, title: '测试番剧', episode: 1, ready: true, progress: 1, watched: false };
+    const { rerender } = render(<WatchingView {...props} mode="today" />);
+    expect(screen.queryByText('下载与订阅')).toBeNull();
+    media.files = [file];
+    rerender(<WatchingView {...props} mode="today" />);
+    await userEvent.click(screen.getByRole('button', { name: '外部播放' }));
+    expect(media.play).toHaveBeenCalledExactlyOnceWith(file);
+    await userEvent.click(screen.getByRole('button', { name: /更多操作/ }));
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: '本地文件' })).toBeVisible();
+    rerender(<WatchingView {...props} mode="watching" />);
+    expect(screen.getByRole('button', { name: '本地文件' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: /下载与订阅/ })).toBeNull();
+  });
+
   it('previews a check on every mark control without committing on hover, focus or a cancelled touch', async () => {
     const request = vi.fn();
     vi.stubGlobal('fetch', request);

@@ -5,7 +5,7 @@ import type { MediaService } from './media.js';
 type FileRequest = { Params: { id: string } };
 type MediaAccess = {
   media?: MediaService;
-  allowed(ip: string): boolean;
+  canManage(ip: string): boolean;
   authenticated(request: FastifyRequest): boolean;
 };
 
@@ -17,7 +17,7 @@ function range(value: string, size: number) {
   if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && start <= end) return { start, end };
 }
 
-export function registerMedia(app: FastifyInstance, { media, allowed, authenticated }: MediaAccess) {
+export function registerMedia(app: FastifyInstance, { media, canManage, authenticated }: MediaAccess) {
   type Playlist = { id: string; episode: number }[];
   const tickets = new Map<string, { id: string; ip: string; expires: number; playlist?: Playlist }>();
   function access(request: FastifyRequest, id?: string) {
@@ -25,7 +25,7 @@ export function registerMedia(app: FastifyInstance, { media, allowed, authentica
     const token = key && tickets.get(key);
     const validLink = id && token && token.ip === request.ip && token.expires > Date.now()
       && (token.id === id || token.playlist?.some(item => item.id === id));
-    if (!media || !allowed(request.ip) || (!validLink && !authenticated(request))) {
+    if (!media || (!validLink && !authenticated(request))) {
       throw Object.assign(new Error('此连接没有文件访问权限。'), { statusCode: 403 });
     }
     return media;
@@ -33,11 +33,18 @@ export function registerMedia(app: FastifyInstance, { media, allowed, authentica
 
   app.get('/api/media', async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store');
-    if (!media || !allowed(request.ip)) return { available: false, online: false, files: [] };
-    return access(request).list();
+    if (!media) return { available: false, online: false, files: [] };
+    const library = await access(request).list();
+    if (canManage(request.ip)) return { ...library, canManage: true };
+    // A player needs completed files, never qB task IDs or the separate WebDAV account.
+    return {
+      available: library.available, online: library.online, canManage: false,
+      files: library.files.filter(file => file.ready).map(file => ({ ...file, webdavPath: undefined }))
+    };
   });
 
   app.delete<FileRequest>('/api/media/:id', async (request, reply) => {
+    if (!canManage(request.ip)) return reply.code(403).send({ error: '此连接没有移除文件的权限。' });
     await access(request).trash(request.params.id);
     for (const [key, ticket] of tickets) {
       if (ticket.id === request.params.id || ticket.playlist?.some(item => item.id === request.params.id)) tickets.delete(key);
@@ -96,6 +103,7 @@ export function registerMedia(app: FastifyInstance, { media, allowed, authentica
       const library = access(request, id);
       const { format, download } = request.query as { format?: string; download?: string };
       if (format !== undefined) return reply.code(400).send({ error: '仅支持原始文件。' });
+      if (download === '1' && !canManage(request.ip)) return reply.code(403).send({ error: '此连接没有保存原文件的权限。' });
       const { handle, size, type, filename } = await library.open(id);
       if (download === '1') {
         const safeName = encodeURIComponent(filename).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16));

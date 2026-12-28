@@ -224,7 +224,7 @@ function SubjectItem({
           >
             {expanded ? '收起集数' : '查看集数'}<ChevronDown size={16} aria-hidden="true" />
           </button>
-          <button
+          {media.canManage !== false && <button
             type="button"
             className="ghost subject-rss-toggle"
             onClick={() => setRssOpen((current) => !current)}
@@ -232,10 +232,10 @@ function SubjectItem({
             aria-label={`${subjectTitle} 下载与订阅`}
             aria-expanded={rssOpen}
             aria-controls={rssOpen ? `subject-rss-${subject.id}` : undefined}
-          ><Rss size={15} aria-hidden="true" />下载与订阅</button>
+          ><Rss size={15} aria-hidden="true" />下载与订阅</button>}
           {media.available ? <button type="button" className="ghost" onClick={() => media.manage(subject.id)}><HardDrive size={16} aria-hidden="true" />本地文件</button> : null}
         </div>
-        {rssOpen ? <SubjectRssPanel id={`subject-rss-${subject.id}`} subjectId={subject.id} disabled={disabled} /> : null}
+        {media.canManage !== false && rssOpen ? <SubjectRssPanel id={`subject-rss-${subject.id}`} subjectId={subject.id} disabled={disabled} /> : null}
         {expanded && loadingEpisodes ? <p role="status">正在加载集数。</p> : null}
         {expanded && episodeError ? <div className="episode-load-error"><p role="alert">{episodeError}</p>
           <button type="button" className="secondary" disabled={disabled || loadingEpisodes} onClick={() => void loadEpisodes()}>重试加载集数</button></div> : null}

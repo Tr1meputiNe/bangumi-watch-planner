@@ -15,6 +15,7 @@ export type MediaFile = {
 export type MediaLibrary = {
   available: boolean;
   online: boolean;
+  canManage?: boolean;
   files: MediaFile[];
   webdav?: { url: string; username: string };
 };

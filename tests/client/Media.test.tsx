@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MediaLibraryButton, MediaProvider, useMedia } from '../../src/client/Media.js';
 import type { MediaFile } from '../../src/client/api.js';
@@ -21,10 +21,10 @@ function Fixture() {
   </>;
 }
 
-function setup(files = [file], link = location.origin + '/api/media/library-id/stream?ticket=fake') {
+function setup(files = [file], link = location.origin + '/api/media/library-id/stream?ticket=fake', canManage?: boolean) {
   const onWatched = vi.fn().mockResolvedValue(undefined);
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
-    if (input === '/api/media') return Response.json({ available: true, online: true, files,
+    if (input === '/api/media') return Response.json({ available: true, online: true, files, canManage,
       webdav: { url: 'http://localhost:8787/', username: 'planner' } });
     if (input === root + '/link?series=1') return Response.json({ url: link.replace('/stream?', '/playlist.m3u?') });
     if (input === root + '/link') return Response.json({ url: link });
@@ -44,6 +44,32 @@ async function open() {
 afterEach(() => vi.restoreAllMocks());
 
 describe('MediaProvider', () => {
+  it('keeps playback and playlists available without media management or WebDAV controls', async () => {
+    const { calls } = setup([file, { ...file, id: 'first', episode: 1 }], undefined, false);
+    fireEvent.click(screen.getByText('本地文件'));
+    fireEvent.click(await screen.findByRole('button', { name: /新番/ }));
+    expect(screen.queryByRole('button', { name: /下载|移除|zFuse/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '播放新番 · 第 2 集' }));
+    expect(await screen.findByRole('link', { name: '用 IINA 打开' })).toBeVisible();
+    expect(screen.queryByText('保存原文件')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '整番连播' }));
+    await waitFor(() => expect(calls(root + '/link?series=1')).toHaveLength(1));
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+    await act(async () => { fireEvent.click(screen.getByText('管理本番')); });
+    expect(screen.getAllByRole('article')).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: /下载|移除|zFuse/ })).toBeNull();
+    expect(calls('/api/subjects/12/rss')).toHaveLength(0);
+  });
+
+  it.each(['iPhone', 'Android'])('uses a stream ticket on %s without exposing WebDAV credentials', async agent => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(agent);
+    const { link } = setup([file], undefined, false);
+    await open();
+    expect(await screen.findByRole('link', { name: '在浏览器中打开' })).toHaveAttribute('href', link);
+    expect(screen.getByRole('button', { name: '复制临时链接' })).toBeEnabled();
+    expect(screen.queryByText(/zFuse|WebDAV|IINA|PotPlayer|保存原文件/)).toBeNull();
+  });
+
   it('collapses series by subject id and sorts each group by episode, including downloads and duplicate versions', async () => {
     const { calls } = setup([
       { ...file, id: 'ten', episode: 10, episodeId: 110 },

@@ -143,7 +143,7 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
   }));
   const canUseRss = (ip: string) => rss?.allowedClients.includes(ip.replace(/^::ffff:/, '')) ?? false;
   registerMedia(app, {
-    media: rss?.media, allowed: canUseRss,
+    media: rss?.media, canManage: canUseRss,
     authenticated: request => !apiToken || parseCookieValue(request.headers.cookie, API_TOKEN_COOKIE) === apiToken
       || request.headers['x-bwp-token'] === apiToken
   });

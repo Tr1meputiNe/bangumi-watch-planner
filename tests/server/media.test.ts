@@ -138,12 +138,59 @@ describe('managed media', () => {
     expect((await app.inject(target)).statusCode).toBe(403);
   });
 
+  it('lets a device outside the management allowlist play ready files without exposing downloads or WebDAV', async () => {
+    const { app, media, id, url, qb } = await fixture();
+    const viewer = { remoteAddress: '100.64.1.8', headers };
+    const library = await media.list();
+    const ready = { ...library.files[0], webdavPath: 'private/episode.mp4' };
+    vi.spyOn(media, 'list').mockResolvedValue({
+      ...library, webdav: { username: 'private', url: 'https://private.test/' },
+      files: [ready, { ...ready, id: 'task-private', ready: false }]
+    });
+    const response = await app.inject({ url: '/api/media', ...viewer });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ available: true, canManage: false, files: [{ id, ready: true }] });
+    expect(response.body).not.toContain('private');
+    const owner = (await app.inject({ url: '/api/media', headers })).json();
+    expect(owner).toMatchObject({ canManage: true, webdav: { username: 'private' } });
+    expect(owner.files).toHaveLength(2);
+    expect(owner.files[0].webdavPath).toBe(ready.webdavPath);
+    expect((await app.inject({ method: 'DELETE', url, ...viewer })).statusCode).toBe(403);
+    expect((await app.inject({ url: url + '/stream?download=1', ...viewer })).statusCode).toBe(403);
+    expect((await app.inject({ url: '/api/subjects/1/mikan', ...viewer })).statusCode).toBe(403);
+    expect(qb.detach).not.toHaveBeenCalled();
+  });
+
+  it('allows a viewer to play and seek single files and playlists with device-bound tickets', async () => {
+    const { app, url } = await fixture();
+    const remoteAddress = '100.64.1.8';
+    const stream = url + '/stream';
+    expect((await app.inject({ url: stream, remoteAddress })).statusCode).toBe(403);
+    expect((await app.inject({ url: stream, remoteAddress, headers })).body).toBe('0123456789');
+    for (const series of [false, true]) {
+      const issued = await app.inject({ method: 'POST', url: url + '/link' + (series ? '?series=1' : ''), headers, remoteAddress });
+      expect(issued.statusCode).toBe(200);
+      const link = new URL(issued.json().url);
+      if (series) {
+        const playlist = await app.inject({ url: link.pathname + link.search, remoteAddress });
+        expect(playlist.body).toContain(stream + link.search);
+      }
+      const target = stream + link.search;
+      expect((await app.inject({ method: 'HEAD', url: target, remoteAddress })).headers['content-length']).toBe('10');
+      const part = await app.inject({ url: target, remoteAddress, headers: { range: 'bytes=2-5' } });
+      expect(part.statusCode).toBe(206);
+      expect(part.body).toBe('2345');
+      expect((await app.inject({ url: target })).statusCode).toBe(403);
+      expect((await app.inject({ url: target + '&download=1', remoteAddress })).statusCode).toBe(403);
+    }
+  });
+
   it('restricts external links by time, IP, item and method, and rejects cross-site writes', async () => {
     const { app, url } = await fixture();
     expect((await app.inject('/api/media')).statusCode).toBe(403);
     expect((await app.inject({ method: 'POST', url: url + '/link' })).statusCode).toBe(403);
     expect((await app.inject({ method: 'POST', url: url + '/link?series=1' })).statusCode).toBe(403);
-    expect((await app.inject({ url: '/api/media', headers, remoteAddress: '127.0.0.9' })).json().available).toBe(false);
+    expect((await app.inject({ url: '/api/media', remoteAddress: '127.0.0.9' })).statusCode).toBe(403);
     expect((await app.inject({ method: 'DELETE', url, headers: { ...headers, origin: 'https://other.test' } })).statusCode).toBe(403);
     const result = await app.inject({ method: 'POST', url: url + '/link', headers });
     expect(result.statusCode).toBe(200);
