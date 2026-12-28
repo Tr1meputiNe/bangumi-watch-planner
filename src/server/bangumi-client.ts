@@ -1,15 +1,18 @@
+import { z } from 'zod';
 import type {
   AnimeSearchSubject,
   BangumiCalendarDay,
   BangumiClient,
   BangumiCollectionPage,
+  BangumiCollectionType,
   BangumiEpisodePage,
   BangumiSubjectSearchPage,
   BangumiUser,
   CalendarDay
 } from './types.js';
-import { fetchBroadcastCatalog, fetchYucUpcomingCatalog, shiftAirDate, type BroadcastSchedule } from './broadcast-schedule.js';
-import { todayInShanghai, weekdayFromDate } from '../shared/date.js';
+import { fetchBangumiData, fetchBroadcastCatalog, fetchYucUpcomingCatalog, type BroadcastSchedule } from './broadcast-schedule.js';
+import { shiftAirDate, todayInShanghai, weekdayFromDate } from '../shared/date.js';
+import { getNetworkFailure, getNetworkFailureMessage } from './network-errors.js';
 
 type BangumiClientDeps = {
   fetch?: typeof fetch;
@@ -17,20 +20,37 @@ type BangumiClientDeps = {
   onUnauthorized?: (rejectedToken: string) => Promise<void>;
   userAgent: string;
   maxRetries?: number;
+  writeMaxRetries?: number;
   retryDelayMs?: number;
+  requestTimeoutMs?: number;
 };
 
 const API_BASE = 'https://api.bgm.tv';
 const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+const subjectDetails = z.object({
+  id: z.number().int().positive(), type: z.number().int(), name: z.string().trim().min(1),
+  name_cn: z.string().optional(), date: z.string().optional(), eps: z.number().int().optional(),
+  images: z.object({ common: z.string().optional(), medium: z.string().optional(), small: z.string().optional() }).nullish()
+});
+
+function subjectError(message: string, statusCode: number) {
+  return Object.assign(new Error(message), { statusCode, expose: true });
+}
+
 type RequestOptions = {
   auth?: boolean;
+  collectionWrite?: boolean;
+  firstTimeoutMs?: number;
 };
+export type BangumiFailureKind = 'network' | 'timeout' | 'invalid-response' | 'authentication' | 'http';
 
 export class BangumiApiError extends Error {
   constructor(
     message: string,
     readonly statusCode = 502,
-    readonly cause?: unknown
+    readonly cause?: unknown,
+    readonly kind: BangumiFailureKind = 'http',
+    readonly diagnosticCode?: string
   ) {
     super(message);
     this.name = 'BangumiApiError';
@@ -39,31 +59,60 @@ export class BangumiApiError extends Error {
 
 export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
   const fetchImpl = deps.fetch ?? fetch;
-  const maxRetries = deps.maxRetries ?? 2;
+  const defaultRetries = deps.maxRetries ?? 2;
   const retryDelayMs = deps.retryDelayMs ?? 350;
+  const requestTimeoutMs = deps.requestTimeoutMs ?? 15_000;
   const upcomingSeasonCache = new Map<string, { expiresAt: number; result: ReturnType<typeof fetchYucUpcomingCatalog> }>();
   let broadcastCatalogCache: { expiresAt: number; result: Promise<Awaited<ReturnType<typeof fetchBroadcastCatalog>>> } | null = null;
+  let indexCache: { expiresAt: number; result: ReturnType<typeof fetchBangumiData> } | undefined;
+
+  // Share the large title index. A slow download must not hold up the Yuc preview.
+  async function readIndex(waitMs: number) {
+    if (!indexCache || indexCache.expiresAt <= Date.now()) {
+      const result = fetchBangumiData(fetchImpl, deps.userAgent, 90_000);
+      const cache = { result, expiresAt: Date.now() + 6 * 60 * 60_000 };
+      indexCache = cache;
+      void result.then((data) => {
+        if (!data.items?.length) cache.expiresAt = Date.now() + 60_000;
+      });
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        indexCache.result,
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs); })
+      ]);
+    } finally { clearTimeout(timer); }
+  }
 
   function getCachedBroadcastCatalog() {
     if (broadcastCatalogCache && broadcastCatalogCache.expiresAt > Date.now()) {
       return broadcastCatalogCache.result;
     }
-    const result = fetchBroadcastCatalog(fetchImpl, deps.userAgent, new Date());
+    const result = fetchBroadcastCatalog(fetchImpl, deps.userAgent, new Date(), readIndex(5_000).then((data) => data ?? {}));
     broadcastCatalogCache = { expiresAt: Date.now() + 60 * 60 * 1000, result };
-    void result.catch(() => {
+    const discard = () => {
       if (broadcastCatalogCache?.result === result) broadcastCatalogCache = null;
-    });
+    };
+    void result.then((catalog) => {
+      if (!catalog.seasonWindow.authoritative || catalog.seasonWindow.entries.size === 0) discard();
+    }, discard);
     return result;
   }
 
-  async function request<T>(path: string, init: RequestInit = {}, options: RequestOptions = {}): Promise<T> {
-    const token = options.auth === false ? null : await deps.getAccessToken();
+  async function request<T>(path: string, init: RequestInit = {}, options: RequestOptions = {}, retryAuthentication = true, renewedToken?: string): Promise<T> {
+    const token = options.auth === false ? null : renewedToken ?? await deps.getAccessToken();
+    const maxRetries = options.collectionWrite ? deps.writeMaxRetries ?? defaultRetries : defaultRetries;
     let lastError: unknown = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const timeoutSignal = AbortSignal.timeout(attempt === 0 ? options.firstTimeoutMs ?? requestTimeoutMs : requestTimeoutMs);
+      const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+      let response: Response | undefined;
       try {
-        const response = await fetchImpl(`${API_BASE}${path}`, {
+        response = await fetchImpl(`${API_BASE}${path}`, {
           ...init,
+          signal,
           headers: {
             Accept: 'application/json',
             'User-Agent': deps.userAgent,
@@ -73,32 +122,58 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
         });
 
         if (!response.ok) {
-          if (response.status === 401 && token) await deps.onUnauthorized?.(token);
+          // Release rejected responses before retrying or waiting for authentication.
+          await discardResponse(response);
+          if (response.status === 401 && token && deps.onUnauthorized) {
+            let nextToken: string | undefined;
+            try {
+              await deps.onUnauthorized(token);
+              if (retryAuthentication) nextToken = await deps.getAccessToken();
+            } catch (error) {
+              const authError = error as { expose?: boolean; message?: string; statusCode?: number };
+              throw new BangumiApiError(authError.expose && authError.message ? authError.message : 'Bangumi 登录续期暂时失败，请稍后重试', authError.statusCode ?? 502, error, 'authentication', getNetworkFailure(error).code);
+            }
+            if (nextToken && nextToken !== token) return await request<T>(path, init, options, false, nextToken);
+          }
           if (TRANSIENT_STATUS_CODES.has(response.status) && attempt < maxRetries) {
             await delay(retryDelayMs * (attempt + 1));
             continue;
           }
-          const body = await response.text().catch(() => '');
-          throw new BangumiApiError(`Bangumi API ${response.status}: ${body || path}`, response.status);
+          throw new BangumiApiError(`Bangumi API ${response.status}`, response.status);
         }
 
         if (response.status === 204) {
           return undefined as T;
         }
+        if (options.collectionWrite && [200, 201, 205].includes(response.status)) {
+          const body = await response.text();
+          if (body.trim()) JSON.parse(body);
+          return undefined as T;
+        }
 
         return (await response.json()) as T;
       } catch (error) {
+        if (init.signal?.aborted || (error instanceof Error && error.name === 'AbortError' && !timeoutSignal.aborted)) throw error;
         lastError = error;
+        if (!(error instanceof BangumiApiError) && timeoutSignal.aborted) {
+          const { code } = getNetworkFailure(timeoutSignal.reason);
+          lastError = new BangumiApiError(`Bangumi API request timed out${code ? ` (${code})` : ''}`, 504, error, 'timeout', code);
+        }
         if (error instanceof BangumiApiError || attempt >= maxRetries) {
           break;
         }
         await delay(retryDelayMs * (attempt + 1));
+      } finally {
+        await discardResponse(response);
       }
     }
 
     if (lastError instanceof BangumiApiError) throw lastError;
 
-    throw new BangumiApiError('Bangumi API request failed', 502, lastError);
+    if (lastError instanceof SyntaxError) throw new BangumiApiError('Bangumi returned invalid JSON response', 502, lastError, 'invalid-response');
+    const { kind, code } = getNetworkFailure(lastError);
+    const message = kind === 'timeout' ? 'Bangumi API request timed out' : 'Bangumi API request failed';
+    throw new BangumiApiError(`${message}${code ? ` (${code})` : ''}`, kind === 'timeout' ? 504 : 502, lastError, kind, code);
   }
 
   async function writeCollection(subjectId: number, method: 'POST' | 'PATCH', body: object, episodes = false): Promise<void> {
@@ -106,17 +181,19 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
-    });
+    }, { collectionWrite: true });
   }
 
-  function getAnimeCollections(username: string, type: 1 | 3 | 4, limit: number, offset: number) {
+  function getAnimeCollections(username: string, type: BangumiCollectionType, limit: number, offset: number) {
     const params = new URLSearchParams({
       subject_type: '2',
       type: String(type),
       limit: String(limit),
       offset: String(offset)
     });
-    return request<BangumiCollectionPage>(`/v0/users/${encodeURIComponent(username)}/collections?${params}`);
+    return request<BangumiCollectionPage>(`/v0/users/${encodeURIComponent(username)}/collections?${params}`, {}, {
+      firstTimeoutMs: deps.requestTimeoutMs ?? 60_000
+    });
   }
 
   async function searchAnimeSubjects(keyword: string): Promise<AnimeSearchSubject[]> {
@@ -149,13 +226,48 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
     getUpcomingSeasonCatalog(seasonKey) {
       const cached = upcomingSeasonCache.get(seasonKey);
       if (cached && cached.expiresAt > Date.now()) return cached.result;
-      const result = fetchYucUpcomingCatalog(fetchImpl, deps.userAgent, seasonKey, searchAnimeSubjects);
-      upcomingSeasonCache.set(seasonKey, { expiresAt: Date.now() + 6 * 60 * 60 * 1000, result });
-      void result.catch(() => upcomingSeasonCache.delete(seasonKey));
+      const result = fetchYucUpcomingCatalog(fetchImpl, deps.userAgent, seasonKey, readIndex(250)).then(async (catalog) => {
+        if (catalog.entries.size || catalog.previews?.length || !cached) return catalog;
+        // The station can remove an entire season before its dedicated page goes live.
+        const previous = await cached.result;
+        return { ...previous, matching: false, stale: true };
+      });
+      const cache = { expiresAt: Date.now() + 60 * 60_000, result };
+      upcomingSeasonCache.set(seasonKey, cache);
+      const discard = () => {
+        if (upcomingSeasonCache.get(seasonKey)?.result === result) upcomingSeasonCache.delete(seasonKey);
+      };
+      void result.then((catalog) => {
+        if (!catalog.entries.size && !catalog.previews?.length) discard();
+        else if (catalog.stale) cache.expiresAt = 0;
+        else if (catalog.matching) void indexCache?.result.then(() => { cache.expiresAt = 0; });
+        else if (!catalog.entries.size) cache.expiresAt = Date.now() + 60_000;
+      }, discard);
       return result;
     },
 
     getAnimeCollections,
+
+    async getAnimeSubject(subjectId) {
+      if (!Number.isSafeInteger(subjectId) || subjectId <= 0) throw subjectError('请输入有效的 Bangumi 条目编号。', 400);
+      let raw: unknown;
+      try {
+        raw = await request(`/v0/subjects/${subjectId}`);
+      } catch (error) {
+        if (error instanceof BangumiApiError) {
+          if (error.statusCode === 404) throw subjectError('找不到这个 Bangumi 条目，请核对编号。', 404);
+          if (error.statusCode === 429) throw subjectError('Bangumi 请求过于频繁，请稍后重试。', 429);
+          if (error.kind === 'network' || error.kind === 'timeout') {
+            throw subjectError(getNetworkFailureMessage({ kind: error.kind, code: error.diagnosticCode }), error.statusCode);
+          }
+        }
+        throw subjectError('暂时无法读取 Bangumi 条目，请稍后重试。', 502);
+      }
+      const subject = subjectDetails.safeParse(raw);
+      if (!subject.success || subject.data.id !== subjectId) throw subjectError('Bangumi 返回的条目数据异常，请稍后重试。', 502);
+      if (subject.data.type !== 2) throw subjectError('该条目不是动画，请选择动画条目。', 400);
+      return mapSearchResult(subject.data);
+    },
 
     async getSubjectCollection(subjectId) {
       try {
@@ -270,4 +382,11 @@ function mapSearchResult(subject: BangumiSubjectSearchPage['data'][number]): Ani
 async function delay(ms: number): Promise<void> {
   if (ms <= 0) return;
   await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function discardResponse(response: Response | undefined): Promise<void> {
+  if (!response?.body || response.bodyUsed) return;
+  try { await response.body.cancel(); } catch {
+    // Disposal must not replace the HTTP status or original request error.
+  }
 }

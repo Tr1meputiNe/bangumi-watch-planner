@@ -1,7 +1,5 @@
 import type { BacklogTaskRow, EpisodeRow } from './types.js';
-import { todayInShanghai } from '../shared/date.js';
-
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+import { compareAirTime, isValidDate, todayInShanghai } from '../shared/date.js';
 
 export function buildReminderCandidates(episodes: EpisodeRow[], today = todayInShanghai()): EpisodeRow[] {
   return episodes
@@ -25,17 +23,8 @@ export function buildReminderCandidates(episodes: EpisodeRow[], today = todayInS
 }
 
 export function isValidDateString(value: string): boolean {
-  if (!DATE_RE.test(value)) return false;
-  const [yearText, monthText, dayText] = value.split('-');
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return (
-    date.getUTCFullYear() === year &&
-    date.getUTCMonth() === month - 1 &&
-    date.getUTCDate() === day
-  );
+  // Match the original Date.UTC check, which excluded years 0000–0099.
+  return isValidDate(value) && !value.startsWith('00');
 }
 
 export function shouldNotifyToday(lastNotificationDate: string | null, today = todayInShanghai()): boolean {
@@ -49,11 +38,8 @@ export function createDailyNotificationSummary(
 export function createDailyNotificationSummary(
   seasonalEpisodes: EpisodeRow[]
 ): { title: string; body: string } | null {
-  const sections: string[] = [];
-  if (seasonalEpisodes.length > 0) {
-    sections.push(`今日新番待看：${formatEpisodes(seasonalEpisodes)}`);
-  }
-  return sections.length === 0 ? null : { title: '今日追番计划', body: sections.join('\n') };
+  if (!seasonalEpisodes.length) return null;
+  return { title: '今日追番计划', body: `今日新番待看：${formatEpisodes(seasonalEpisodes)}` };
 }
 
 function formatEpisodes(episodes: EpisodeRow[]): string {
@@ -73,11 +59,4 @@ function formatEpisodes(episodes: EpisodeRow[]): string {
 
 function displaySubject(episode: EpisodeRow): string {
   return episode.subjectNameCn || episode.subjectName;
-}
-
-function compareAirTime(a: string, b: string): number {
-  if (a && b) return a.localeCompare(b);
-  if (a) return -1;
-  if (b) return 1;
-  return 0;
 }

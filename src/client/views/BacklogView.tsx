@@ -1,10 +1,11 @@
 import { Fragment, useEffect, useId, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, ImageOff, Pause, Search, Shuffle, TvMinimalPlay } from 'lucide-react';
+import { ChevronDown, ChevronUp, HardDrive, ImageOff, Pause, Play, Search, Shuffle, TvMinimalPlay } from 'lucide-react';
 import { completeBacklog, markWatched, markUnwatched, markWatchedThrough, pauseBacklog } from '../api.js';
 import type { BacklogData, DashboardSubject } from '../../server/types.js';
 import { displayEpisodeTitle, displaySubjectName, episodeProgress } from '../../shared/format.js';
 import WatchProgressGrid from '../WatchProgressGrid.js';
 import CoverImage from '../CoverImage.js';
+import { useMedia } from '../Media.js';
 import '../backlog.css';
 
 type Props = {
@@ -189,7 +190,7 @@ export default function BacklogView({ data, disabled, onChanged, onError }: Prop
           <div className="free-backlog-toolbar">
             <label className="free-backlog-search">
               <Search size={16} aria-hidden="true" />
-              <input type="search" aria-label="搜索补番" placeholder="搜索中文名或原名" value={query}
+              <input type="search" aria-label="搜索补番" placeholder="搜索番名" value={query}
                 onChange={(event) => { setQuery(event.target.value); setVisibleCount(PAGE_SIZE); collapseDetails(false); }} />
             </label>
             <select aria-label="补番排序" value={sort} className="free-backlog-sort"
@@ -304,6 +305,8 @@ function SubjectProgressPanel({ subject, panelId, closing, disabled, busyAction,
   const title = displaySubjectName(subject.name, subject.nameCn);
   const next = subject.nextEpisode;
   const episodes = subject.progressEpisodes ?? subject.mainEpisodes ?? [];
+  const media = useMedia();
+  const file = next && media.find(subject.id, next.id);
   return (
     <section id={panelId} className={`free-backlog-details${closing ? ' is-closing' : ''}`} role="region" aria-label={`${title}观看进度`} aria-hidden={closing || undefined} inert={closing}>
       <div className="free-backlog-details-clip"><div className="free-backlog-details-inner">
@@ -311,6 +314,14 @@ function SubjectProgressPanel({ subject, panelId, closing, disabled, busyAction,
           <div><h3>{title}<span>观看进度</span></h3><p>{next ? `下一集 · 第 ${episodeProgress(next)} 集 · ${displayEpisodeTitle(next.name, next.nameCn, next.sort)}` : '暂无未看的本篇集数'}</p></div>
           <button type="button" className="ghost" aria-label={`收起《${title}》的集数`} onClick={onCollapse}>收起<ChevronUp size={15} aria-hidden="true" /></button>
         </header>
+        {media.available && <div className="media-backlog">
+          {file?.ready && <button type="button" onClick={() => media.play(file)}>
+            <Play size={16} />外部播放第 {file.episode} 集
+          </button>}
+          <button type="button" className="secondary" onClick={() => media.manage(subject.id)}>
+            <HardDrive size={16} />{file && !file.ready ? '下载中 ' + Math.floor(file.progress * 100) + '%' : '下载与本地文件'}
+          </button>
+        </div>}
         {episodes.length > 0 || subject.eps > 0 ? (
           <WatchProgressGrid subjectTitle={title} episodes={episodes} totalEpisodes={subject.eps} disabled={disabled}
             motionKey={`backlog-episode-${subject.id}`}

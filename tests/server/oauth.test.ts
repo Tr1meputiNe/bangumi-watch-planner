@@ -20,11 +20,12 @@ describe('personal token connection', () => {
   it('validates identity and real expiry before persisting a token, without needing OAuth credentials', async () => {
     const expires = Math.floor(Date.now() / 1000) + 3600;
     const fetcher = validResponses(expires);
-    const { manager, values } = setup(fetcher);
+    const { manager, values } = setup(fetcher, { reauthorization_required: 'true' });
     await manager.setPersonalAccessToken!('  personal-token  ');
     expect(values.get('access_token')).toBe('personal-token');
     expect(values.get('access_token_expires_at')).toBe(String(expires * 1000));
     expect(values.get('auth_mode')).toBe('personal');
+    expect(values.get('reauthorization_required')).toBe('false');
     expect(await manager.getAccessToken()).toBe('personal-token');
     expect(await manager.getAuthStatus()).toMatchObject({ authenticated: true, configured: false, username: 'token-user', nickname: '令牌用户' });
     expect(fetcher).toHaveBeenCalledWith('https://api.bgm.tv/v0/me', expect.objectContaining({ redirect: 'error', headers: expect.objectContaining({ Authorization: 'Bearer personal-token' }) }));
@@ -87,6 +88,28 @@ describe('personal token connection', () => {
 });
 
 describe('OAuth manager', () => {
+  it('keeps valid access-token sessions independent of temporary Keychain failures', async () => {
+    const values = new Map([['username', 'test'], ['access_token', 'valid-access'], ['access_token_expires_at', String(Date.now() + 3600_000)]]);
+    const getRefreshToken = vi.fn(async () => { throw new Error('Keychain locked'); });
+    const manager = createOAuthManager({ clientId: 'app', clientSecret: 'secret', baseUrl: 'http://127.0.0.1:3777',
+      settings: { get: async (key) => values.get(key) ?? null, set: async (key, value) => { values.set(key, value); } },
+      tokenStore: { getRefreshToken, setRefreshToken: vi.fn(), deleteRefreshToken: vi.fn() }
+    });
+    await expect(manager.getAuthStatus()).resolves.toMatchObject({ authenticated: true });
+    expect(getRefreshToken).not.toHaveBeenCalled();
+  });
+
+  it('does not read the OAuth Keychain for an expired personal-token session', async () => {
+    const values = new Map([['username', 'test'], ['auth_mode', 'personal'], ['access_token_expires_at', '0']]);
+    const getRefreshToken = vi.fn(async () => { throw new Error('Keychain locked'); });
+    const manager = createOAuthManager({ clientId: '', clientSecret: '', baseUrl: 'http://127.0.0.1:3777',
+      settings: { get: async (key) => values.get(key) ?? null, set: async (key, value) => { values.set(key, value); } },
+      tokenStore: { getRefreshToken, setRefreshToken: vi.fn(), deleteRefreshToken: vi.fn() }
+    });
+    await expect(manager.getAuthStatus()).resolves.toMatchObject({ authenticated: false });
+    expect(getRefreshToken).not.toHaveBeenCalled();
+  });
+
   it('builds a Bangumi authorization URL and persists state', async () => {
     const settings = new Map<string, string>();
     const manager = createOAuthManager({
@@ -223,7 +246,7 @@ describe('OAuth manager', () => {
       clientId: 'client-id',
       clientSecret: 'client-secret',
       baseUrl: 'http://127.0.0.1:3777',
-      fetch: vi.fn(async () => ({ ok: false, status: 400 })),
+      fetch: vi.fn(async () => new Response(null, { status: 400 })),
       settings: {
         get: async (key) => key === 'oauth_state' ? 'state-ok' : null,
         set: async () => undefined
@@ -248,14 +271,11 @@ describe('OAuth manager', () => {
       ['access_token_expires_at', String(Date.now() - 1000)]
     ]);
     let refreshToken = 'old-refresh';
-    const fetch = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({
-        access_token: 'new-access',
-        refresh_token: 'new-refresh',
-        expires_in: 604800,
-        token_type: 'Bearer'
-      })
+    const fetch = vi.fn(async () => Response.json({
+      access_token: 'new-access',
+      refresh_token: 'new-refresh',
+      expires_in: 604800,
+      token_type: 'Bearer'
     }));
     const manager = createOAuthManager({
       clientId: 'client-id',
@@ -372,14 +392,11 @@ describe('OAuth manager', () => {
 
   it('clears OAuth state after a successful callback', async () => {
     const settings = new Map<string, string>([['oauth_state', 'state-ok']]);
-    const fetch = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({
-        access_token: 'access',
-        refresh_token: 'refresh',
-        expires_in: 604800,
-        token_type: 'Bearer'
-      })
+    const fetch = vi.fn(async () => Response.json({
+      access_token: 'access',
+      refresh_token: 'refresh',
+      expires_in: 604800,
+      token_type: 'Bearer'
     }));
     const manager = createOAuthManager({
       clientId: 'client-id',

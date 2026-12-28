@@ -182,6 +182,26 @@ function completedSyncStatus(subjectsSynced = 1, episodesSynced = 12) {
 }
 
 describe('App', () => {
+  it.each(['/api/auth/status', '/api/dashboard'])('keeps startup retry available after %s fails', async (failedPath) => {
+    vi.useFakeTimers();
+    let offline = true;
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (offline && path === failedPath) return Response.json({ error: '暂时离线' }, { status: 503 });
+      if (path === '/api/auth/status') return Response.json({ authenticated: true, username: 'sai' });
+      if (path === '/api/dashboard') return Response.json(dashboard);
+      if (path === '/api/backlog') return Response.json(emptyBacklog);
+      if (path === '/api/sync/status') return Response.json(completedSyncStatus());
+      throw new Error(`Unexpected request ${path}`);
+    }));
+
+    await act(async () => { render(<App />); });
+    expect(screen.getByText('暂时离线')).toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    offline = false;
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试' })); });
+    expect(screen.getByLabelText('今日追番')).toBeInTheDocument();
+  });
+
   it('refreshes cached search results when returning to backlog', async () => {
     let changed = false;
     let searchRequests = 0;
@@ -380,7 +400,10 @@ describe('App', () => {
         return Response.json({
           ...emptyBacklog,
           active: [{ ...dashboard.subjects[0], id: 90, nameCn: '补番动画', image: 'backlog-cover.jpg' }],
-          recent: [{ ...dashboard.subjects[0], id: 90, nameCn: '补番动画', image: 'backlog-cover.jpg' }],
+          recent: [{
+            ...dashboard.subjects[0], id: 90, nameCn: '补番动画', image: 'backlog-cover.jpg',
+            nextEpisode: { ...dashboard.subjects[0].nextEpisode, id: 92, subjectId: 90 }
+          }],
           todayTasks: [{
             id: 91,
             episodeId: 92,
@@ -404,7 +427,8 @@ describe('App', () => {
     render(<App />);
 
     expect(await screen.findByRole('tab', { name: '今日' })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByRole('heading', { name: '今天' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '今日追番', level: 1 })).toBeInTheDocument();
+    expect(screen.queryByText(/集新番待看/)).not.toBeInTheDocument();
     expect(screen.queryByText('今天看什么')).not.toBeInTheDocument();
     expect(screen.queryByText(/追番与补番分开安排/)).not.toBeInTheDocument();
     expect(screen.getByLabelText('今日追番')).toHaveTextContent('测试番剧');
@@ -412,6 +436,9 @@ describe('App', () => {
     expect(screen.getByLabelText('接着看')).toContainElement(backlogTitle);
     expect(within(screen.getByLabelText('接着看')).getAllByRole('link', { name: '补番动画' })[0].querySelector('img')).toHaveAttribute('src', 'backlog-cover.jpg');
     expect(screen.queryByLabelText('今日补番')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /查看.*集数|展开集数/ })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('今日追番').querySelector('.watch-progress-grid')).toBeNull();
+    expect(within(screen.getByLabelText('接着看')).getByLabelText('补番动画集数进度')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '换一部' })).not.toBeInTheDocument();
     expect(screen.getByRole('tab', { name: '追番' })).toHaveAttribute('aria-selected', 'false');
   });
@@ -488,7 +515,7 @@ describe('App', () => {
     render(<App />);
 
     expect(await screen.findAllByText('测试番剧')).not.toHaveLength(0);
-    expect(await screen.findByText('Bangumi 暂时不可用 可点击“立即同步”重试。')).toBeInTheDocument();
+    expect(await screen.findByText('同步错误：Bangumi 暂时不可用')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '立即同步' })).toBeEnabled();
   });
 
@@ -661,12 +688,12 @@ describe('App', () => {
     }
     await userEvent.click(await screen.findByRole('button', { name: button }));
 
-    expect(await screen.findByText('无法连接本机服务，请确认应用仍在运行后重试。')).toBeInTheDocument();
+    expect(await screen.findByText('同步错误：无法连接本机服务，请确认应用仍在运行后重试。')).toBeInTheDocument();
     expect(screen.queryByText('Failed to fetch')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '立即同步' })).toBeEnabled();
   });
 
-  it('shows an HTTP fallback when an error response has no usable message', async () => {
+  it('keeps a sync request failure visible until dismissed when an error response has no usable message', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
       if (url === '/api/auth/status') {
@@ -683,9 +710,11 @@ describe('App', () => {
     vi.useFakeTimers();
     fireEvent.click(syncButton);
     await act(async () => { await Promise.resolve(); });
-    expect(screen.getByText('请求失败（HTTP 502）')).toBeInTheDocument();
+    expect(screen.getByText('同步错误：请求失败（HTTP 502）')).toBeInTheDocument();
     await act(async () => { vi.advanceTimersByTime(8_000); });
-    expect(screen.queryByText('请求失败（HTTP 502）')).not.toBeInTheDocument();
+    expect(screen.getByText('同步错误：请求失败（HTTP 502）')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '关闭同步错误' }));
+    expect(screen.queryByText('同步错误：请求失败（HTTP 502）')).not.toBeInTheDocument();
   });
 
   it('shows seven tabs in the required order and loads today backlog immediately', async () => {
@@ -742,6 +771,47 @@ describe('App', () => {
     expect(screen.queryByText('测试番剧')).not.toBeInTheDocument();
   });
 
+  it('opens the real search with /, restores focus, and remembers the selected theme', async () => {
+    // Node can expose an unusable localStorage without --localstorage-file.
+    const preferences = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => preferences.get(key) ?? null,
+      setItem: (key: string, value: string) => preferences.set(key, value)
+    });
+    const user = userEvent.setup();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = input.toString();
+      if (url === '/api/auth/status') return Response.json({ authenticated: true, username: 'sai' });
+      if (url === '/api/dashboard') return Response.json(dashboard);
+      if (url === '/api/backlog') return Response.json(emptyBacklog);
+      if (url === '/api/sync/status') return Response.json(completedSyncStatus());
+      if (url === '/api/media') return Response.json({ available: true, online: true, files: [] });
+      throw new Error('Unexpected request ' + url);
+    }));
+    const first = render(<App />);
+    const search = await screen.findByRole('button', { name: '搜索番剧' });
+    await user.keyboard('/');
+    const dialog = screen.getByRole('dialog', { name: '搜索番剧' });
+    const field = within(dialog).getByLabelText('搜索动画');
+    expect(field).toHaveFocus();
+    await user.type(field, 'test/2');
+    expect(field).toHaveValue('test/2');
+    await user.click(within(dialog).getByRole('button', { name: '关闭搜索' }));
+    expect(search).toHaveFocus();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: '补番' }));
+    expect(await screen.findByLabelText('搜索动画')).toHaveValue('test/2');
+    await user.click(screen.getByRole('button', { name: '切换明暗主题' }));
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark');
+    first.unmount();
+    render(<App />);
+    await screen.findByRole('tab', { name: '今日' });
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark');
+    await user.click(screen.getByRole('button', { name: '切换明暗主题' }));
+    expect(document.documentElement).toHaveAttribute('data-theme', 'light');
+    expect(preferences.get('bwp.theme')).toBe('light');
+  });
+
   it('moves keyboard focus through the mobile more menu and keeps the selected page visible', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = input.toString();
@@ -765,6 +835,58 @@ describe('App', () => {
     expect(more).toHaveFocus();
     expect(more).toHaveAttribute('aria-current', 'page');
     expect(more).toHaveTextContent('搁置');
+  });
+
+  it('loads RSS only after opening a title and supports updating the rule and choosing a download', async () => {
+    const binding = { url: 'https://mikanime.tv/RSS/Bangumi?bangumiId=4106', enabled: false, include: '1080p', exclude: '合集' };
+    const items = [
+      { id: 'episode-7-a', title: '测试番剧 [07][1080p]', publishedAt: '2026-08-05T12:00:00Z', downloadable: true, matches: true, episode: 7 },
+      { id: 'episode-7-b', title: '测试番剧 [07][720p]', publishedAt: '2026-08-05T11:00:00Z', downloadable: true, queued: true, matches: false, episode: 7 }
+    ];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if (url === '/api/auth/status') return Response.json({ authenticated: true, username: 'sai', nickname: 'Sai', lastSyncAt: null });
+      if (url === '/api/dashboard') return Response.json(dashboard);
+      if (url === '/api/backlog') return Response.json(emptyBacklog);
+      if (url === '/api/subjects/1/rss') {
+        return Response.json({
+          available: true,
+          binding: init?.method === 'PUT' ? JSON.parse(String(init.body)) : binding,
+          items
+        });
+      }
+      if (url === '/api/subjects/1/rss/download' && init?.method === 'POST') return new Response(null, { status: 204 });
+      throw new Error(`Unexpected request ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole('tab', { name: '追番' }));
+    const toggle = await screen.findByRole('button', { name: '测试番剧 下载与订阅' });
+    expect(fetchMock.mock.calls.some(([url]) => url.toString().startsWith('/api/subjects/1/rss'))).toBe(false);
+    await user.click(toggle);
+
+    const panel = within(await screen.findByRole('region', { name: 'RSS 订阅设置' }));
+    const include = await panel.findByRole('textbox', { name: '必须包含（可选）' });
+    expect(include).toHaveValue('1080p');
+    expect(panel.getByRole('option', { name: /已入队.*720p/ })).toBeDisabled();
+    fireEvent.change(include, { target: { value: '1080p 简体' } });
+    await user.click(panel.getByRole('checkbox', { name: '自动下载新单集' }));
+    await user.click(panel.getByRole('button', { name: '保存订阅规则' }));
+    expect(await panel.findByText('已保存订阅规则。')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith('/api/subjects/1/rss', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ url: binding.url, include: '1080p 简体', exclude: '合集', enabled: true })
+    }));
+
+    await user.selectOptions(panel.getByRole('combobox', { name: '手动选择版本' }), 'episode-7-a');
+    await user.click(panel.getByRole('button', { name: '下载所选版本' }));
+    expect(await panel.findByText('已发送给 qBittorrent。')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith('/api/subjects/1/rss/download', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ articleId: 'episode-7-a' })
+    }));
   });
 
   it('optimistically removes a seasonal title when it is held', async () => {
@@ -823,6 +945,7 @@ describe('App', () => {
     expect(screen.getByText('第一集')).toBeInTheDocument();
     expect(screen.getByText('22:30')).toBeInTheDocument();
 
+    await userEvent.click(within(screen.getByLabelText('今日追番')).getByRole('button', { name: /更多操作/ }));
     await userEvent.click(screen.getByRole('button', { name: '忽略' }));
 
     await waitFor(() => {
@@ -863,6 +986,7 @@ describe('App', () => {
     render(<App />);
 
     await screen.findByText('第一集');
+    await userEvent.click(within(screen.getByLabelText('今日追番')).getByRole('button', { name: /更多操作/ }));
     await userEvent.click(screen.getByRole('button', { name: '忽略' }));
 
     await waitFor(() => {
@@ -944,6 +1068,7 @@ describe('App', () => {
 
     await screen.findByText('第一集');
     const backlog = screen.getByLabelText('今日追番');
+    await userEvent.click(within(backlog).getByRole('button', { name: /更多操作/ }));
     await userEvent.click(within(backlog).getByRole('button', { name: '明天再看' }));
 
     await waitFor(() => {
@@ -1000,6 +1125,7 @@ describe('App', () => {
     render(<App />);
 
     const backlog = await screen.findByLabelText('今日追番');
+    await userEvent.click(within(backlog).getByRole('button', { name: /更多操作/ }));
     await userEvent.click(within(backlog).getByRole('button', { name: '明天再看' }));
     await waitFor(() => expect(within(backlog).queryByText('第一集')).not.toBeInTheDocument());
 
@@ -1058,7 +1184,8 @@ describe('App', () => {
     render(<App />);
 
     await userEvent.click(await screen.findByRole('tab', { name: '追番' }));
-    expect(await screen.findByText('下一集：第一集 · 播出时间：2026-07-08 22:30')).toBeInTheDocument();
+    const broadcast = await screen.findByText('播出时间：2026-07-08 22:30');
+    expect(broadcast.closest('p')).toHaveTextContent('下一集：第一集 · 播出时间：2026-07-08 22:30');
   });
 
   it('loads a subject episode grid only after the user expands it', async () => {
@@ -1079,7 +1206,8 @@ describe('App', () => {
     render(<App />);
 
     await userEvent.click(await screen.findByRole('tab', { name: '追番' }));
-    expect(await screen.findByText('下一集：第一集 · 播出时间：2026-07-08 22:30')).toBeInTheDocument();
+    const broadcast = await screen.findByText('播出时间：2026-07-08 22:30');
+    expect(broadcast.closest('p')).toHaveTextContent('下一集：第一集 · 播出时间：2026-07-08 22:30');
     expect(episodeRequests).toBe(0);
     expect(screen.queryByLabelText('测试番剧集数进度')).not.toBeInTheDocument();
 
@@ -1430,11 +1558,40 @@ describe('App', () => {
     await userEvent.click(await screen.findByRole('button', { name: '加入补番' }));
 
     expect(screen.getAllByRole('button', { name: '已在看' }).every((button) => button.hasAttribute('disabled'))).toBe(true);
-    expect(await screen.findByText('Bangumi 收藏更新失败，请稍后再试', {}, { timeout: 2_500 })).toBeInTheDocument();
+    expect(await screen.findByText('同步错误：Bangumi 收藏更新失败，请稍后再试', {}, { timeout: 2_500 })).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getAllByRole('button', { name: '加入补番' }).every((button) => !button.hasAttribute('disabled'))).toBe(true);
     });
     expect(fetchMock.mock.calls.filter(([input]) => input.toString() === '/api/search/anime?q=%E6%B5%8B%E8%AF%95')).toHaveLength(2);
+  });
+
+  it('shows one local-save notice during automatic cloud recovery', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (input.toString() === '/api/auth/status') return Response.json({ authenticated: true, username: 'sai' });
+      if (input.toString() === '/api/dashboard') return Response.json({
+        ...dashboard, lastError: 'Bangumi 请求超时（ETIMEDOUT），请稍后重试',
+        syncDiagnostics: { retryPending: true, pendingOperations: 5, failedOperations: [] }
+      });
+      if (input.toString() === '/api/backlog') return Response.json(emptyBacklog);
+      return Response.json({ state: 'idle' });
+    }));
+    render(<App />);
+    expect(await screen.findByText(/5 项操作已保存到本机。Bangumi 暂时无法同步，后台会自动重试/)).toBeVisible();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: '今日' })).toBeEnabled();
+  });
+
+  it('distinguishes locally queued edits from a completed Bangumi sync', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (input.toString() === '/api/auth/status') return Response.json({ authenticated: true, username: 'sai' });
+      if (input.toString() === '/api/dashboard') return Response.json({
+        ...dashboard, syncDiagnostics: { pendingOperations: 2, failedOperations: [] }
+      });
+      if (input.toString() === '/api/backlog') return Response.json(emptyBacklog);
+      return Response.json({ state: 'idle' });
+    }));
+    render(<App />);
+    expect(await screen.findByText(/2 项操作已保存到本机，等待同步到 Bangumi/)).toBeVisible();
   });
 
   it('lets the user retry or ignore failed operations and close a stale warning', async () => {
@@ -1571,7 +1728,9 @@ describe('App', () => {
     await userEvent.type(await screen.findByLabelText('搜索动画'), '测试');
     await userEvent.click(screen.getByRole('button', { name: '搜索' }));
 
-    for (const label of ['尚未播出', '已在看', '已看过']) {
+    const seen = await screen.findByText('已看过');
+    expect(seen.closest('article')?.querySelector('button')).toBeNull();
+    for (const label of ['尚未播出', '已在看']) {
       const buttons = await screen.findAllByRole('button', { name: label });
       expect(buttons.every((button) => button.hasAttribute('disabled'))).toBe(true);
     }
@@ -1774,5 +1933,158 @@ describe('App', () => {
     });
     expect(await screen.findByRole('link', { name: '使用 Bangumi 登录' })).toHaveAttribute('href', '/auth/login');
     expect(dashboardRequests).toBe(0);
+  });
+});
+
+describe('remote connection recovery', () => {
+  function server(reconnect = false) {
+    let required = reconnect;
+    let unavailable = false;
+    class SyncEvents {
+      static instance: SyncEvents;
+      onmessage: ((event: MessageEvent<string>) => void) | null = null;
+      constructor() { SyncEvents.instance = this; }
+      close() {}
+    }
+    vi.stubGlobal('EventSource', SyncEvents);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = input.toString();
+      if (path === '/api/auth/status') {
+        if (unavailable) throw new TypeError('network unavailable');
+        return Response.json({ authenticated: true, username: 'remote-user', nickname: null, lastSyncAt: null, authMode: 'oauth', reauthorizationRequired: required });
+      }
+      if (path === '/api/dashboard') return Response.json(dashboard);
+      if (path === '/api/backlog') return Response.json({ today: '2026-11-09', active: [], recent: [], held: [], completed: [], todayTasks: [], futureDays: [], estimatedCompletionDate: null });
+      if (path === '/api/sync/status') return Response.json({ state: 'idle' });
+      if (path === '/api/settings/token' && init?.method === 'POST') { required = false; return new Response(null, { status: 204 }); }
+      throw new Error(`Unexpected request ${path}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return { fetchMock, failStatus: () => { unavailable = true; }, requireReconnect: () => { required = true; },
+      waitForEvents: () => waitFor(() => expect(SyncEvents.instance?.onmessage).toBeTypeOf('function')),
+      emitSyncError: (error = '同步失败') => SyncEvents.instance.onmessage?.({ data: JSON.stringify({ type: 'error', subjectIds: [], error }) } as MessageEvent<string>),
+      emitSyncSuccess: () => SyncEvents.instance.onmessage?.({ data: JSON.stringify({ type: 'data', subjectIds: [], scopes: ['dashboard'], syncStatus: { ...completedSyncStatus(0, 0), result: { subjectsSynced: 0, episodesSynced: 0, changedSubjectIds: [] } } }) } as MessageEvent<string>) };
+  }
+
+  it('keeps the background failure reason visible and clears it when an unchanged sync recovers', async () => {
+    const { emitSyncError, emitSyncSuccess, waitForEvents } = server();
+    render(<App />);
+    await screen.findByRole('tab', { name: '今日' });
+    await waitForEvents();
+    vi.useFakeTimers();
+    await act(async () => { emitSyncError('Bangumi 请求过于频繁，请稍后重试'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(screen.getByRole('alert')).toHaveTextContent('Bangumi 请求过于频繁，请稍后重试');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await act(async () => { emitSyncSuccess(); });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText('同步完成：0 部番剧，0 集分集')).not.toBeInTheDocument();
+  });
+
+  it('does not let an older successful status response hide a new background failure', async () => {
+    const { fetchMock, emitSyncError } = server();
+    const normalFetch = fetchMock.getMockImplementation()!;
+    let finishStatus!: (response: Response) => void;
+    fetchMock.mockImplementation((input, init) => input.toString() === '/api/sync/status'
+      ? new Promise<Response>((resolve) => { finishStatus = resolve; })
+      : normalFetch(input, init));
+    render(<App />);
+    await screen.findByRole('tab', { name: '今日' });
+    await waitFor(() => expect(finishStatus).toBeDefined());
+    await act(async () => { emitSyncError('Bangumi 请求超时，请稍后重试'); });
+    await act(async () => { finishStatus(Response.json(completedSyncStatus())); });
+    expect(screen.getByRole('alert')).toHaveTextContent('Bangumi 请求超时，请稍后重试');
+  });
+
+  it('renews the local session after a closed event stream and catches up without replaying writes', async () => {
+    const { fetchMock } = server();
+    const streams: Stream[] = [];
+    class Stream {
+      onerror?: () => void;
+      onopen?: () => void;
+      close = vi.fn();
+      constructor() { streams.push(this); }
+    }
+    vi.stubGlobal('EventSource', Stream);
+    const { unmount } = render(<App />);
+    await waitFor(() => expect(streams).toHaveLength(1));
+    const count = (path: string) => fetchMock.mock.calls.filter(([url]) => url === path).length;
+    const authReads = count('/api/auth/status');
+    const statusReads = count('/api/sync/status');
+    const dashboardReads = count('/api/dashboard');
+    vi.useFakeTimers();
+    await act(async () => {
+      streams[0].onerror?.();
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(streams[0].close).toHaveBeenCalledOnce();
+    expect(count('/api/auth/status')).toBe(authReads + 1);
+    expect(streams).toHaveLength(2);
+    await act(async () => { streams[1].onopen?.(); });
+    expect(count('/api/dashboard')).toBeGreaterThan(dashboardReads);
+    expect(count('/api/sync/status')).toBe(statusReads + 1);
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+    streams[1].onerror?.();
+    unmount();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(streams).toHaveLength(2);
+  });
+
+  it('does not independently poll connection state while no sync runs', async () => {
+    vi.useFakeTimers();
+    const { fetchMock } = server();
+    render(<App />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(screen.getByRole('tab', { name: '今日' })).toBeInTheDocument();
+    const count = fetchMock.mock.calls.filter(([url]) => url === '/api/auth/status').length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/auth/status')).toHaveLength(count);
+  });
+
+  it('allows updating the credential in the current browser while the old session is still active', async () => {
+    const { fetchMock } = server();
+    const originalUrl = window.location.href;
+    render(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Bangumi 连接设置' }));
+    const panel = screen.getByRole('region', { name: 'Bangumi 连接' });
+    expect(within(panel).getByRole('link', { name: '获取个人令牌' })).toHaveAttribute('href', 'https://next.bgm.tv/demo/access-token');
+    await userEvent.type(within(panel).getByLabelText('个人令牌'), 'replacement-personal-token');
+    await userEvent.click(within(panel).getByRole('button', { name: '连接' }));
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Bangumi 连接' })).not.toBeInTheDocument());
+    expect(fetchMock).toHaveBeenCalledWith('/api/settings/token', expect.objectContaining({ body: JSON.stringify({ accessToken: 'replacement-personal-token' }) }));
+    expect(window.location.href).toBe(originalUrl);
+    expect(screen.getByRole('tab', { name: '今日' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('shows in-page recovery for a revoked refresh credential without requiring a localhost callback', async () => {
+    server(true);
+    render(<App />);
+    const panel = await screen.findByRole('region', { name: 'Bangumi 连接' });
+    expect(within(panel).getByLabelText('个人令牌')).toHaveAttribute('type', 'password');
+    expect(within(panel).queryByRole('link', { name: '使用 Bangumi 登录' })).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: '今日' })).toBeInTheDocument();
+  });
+
+  it('does not discard the current page when a background connection check has a network failure', async () => {
+    const { failStatus, emitSyncError, waitForEvents } = server();
+    render(<App />);
+    await screen.findByRole('tab', { name: '今日' });
+    await waitForEvents();
+    failStatus();
+    await act(async () => { emitSyncError(); });
+    expect(screen.getByRole('tab', { name: '今日' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '连接 Bangumi' })).not.toBeInTheDocument();
+  });
+
+  it('offers remote recovery after the background service discovers a revoked authorization', async () => {
+    const { requireReconnect, emitSyncError, waitForEvents } = server();
+    render(<App />);
+    await screen.findByRole('tab', { name: '今日' });
+    await waitForEvents();
+    expect(screen.queryByRole('region', { name: 'Bangumi 连接' })).not.toBeInTheDocument();
+    requireReconnect();
+    await act(async () => { emitSyncError(); });
+    expect(await screen.findByRole('region', { name: 'Bangumi 连接' })).toBeInTheDocument();
   });
 });

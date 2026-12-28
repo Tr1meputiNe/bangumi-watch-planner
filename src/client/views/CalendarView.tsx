@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import CoverImage from '../CoverImage.js';
 import type { CalendarDay, CalendarSubject } from '../../server/types.js';
+import { compareAirTime, todayInShanghai, weekdayFromDate } from '../../shared/date.js';
 import { displaySubjectName } from '../../shared/format.js';
 import { deleteBroadcastOverride, saveBroadcastOverride } from '../api.js';
 import { MotionValue, motionStyle } from '../motion.js';
@@ -22,7 +23,7 @@ export default function CalendarView({
   onError: (message: string) => void;
 }) {
   const rawDays = state.days ?? [];
-  const todayWeekdayId = getShanghaiWeekdayId();
+  const todayWeekdayId = weekdayFromDate(todayInShanghai()) ?? -1;
   const days = orderCalendarDaysFromToday(rawDays, todayWeekdayId);
   const today = days.find((day) => day.weekday.id === todayWeekdayId);
   const totalCount = days.reduce((sum, day) => sum + day.items.length, 0);
@@ -95,13 +96,6 @@ function orderCalendarItemsByBroadcastTime(items: CalendarSubject[]): CalendarSu
   });
 }
 
-function compareAirTime(a: string, b: string): number {
-  if (a && b) return a.localeCompare(b);
-  if (a) return -1;
-  if (b) return 1;
-  return 0;
-}
-
 function CalendarSubjectItem({
   index,
   item,
@@ -169,7 +163,7 @@ function CalendarSubjectItem({
         <span>{item.airDate || '日期待定'}</span>
       </time>
       <a className="calendar-cover" href={item.url} target="_blank" rel="noreferrer" aria-label={displaySubjectName(item.name, item.nameCn)}>
-        <CoverImage src={item.image} fallback={item.nameCn || item.name} />
+        <CoverImage src={item.image} />
       </a>
       <div className="calendar-subject-main">
         <a href={item.url} target="_blank" rel="noreferrer" title={displaySubjectName(item.name, item.nameCn)}>{displaySubjectName(item.name, item.nameCn)}</a>
@@ -229,9 +223,4 @@ function formatShanghaiToday(): string {
   }).formatToParts(new Date());
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}年${values.month}月${values.day}日 ${values.weekday}`;
-}
-
-function getShanghaiWeekdayId(): number {
-  const weekday = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', weekday: 'short' }).format(new Date());
-  return { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 }[weekday] ?? -1;
 }

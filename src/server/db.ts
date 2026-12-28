@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { dirname } from 'node:path';
 import { mkdirSync } from 'node:fs';
+import { compareAirTime } from '../shared/date.js';
 import { episodeProgress } from '../shared/format.js';
 import type {
   BacklogTaskRow,
@@ -17,7 +18,7 @@ import type {
 
 export type Repository = SyncRepository & {
   close(): void;
-  listEpisodes(): Promise<EpisodeRow[]>;
+  listEpisodes(subjectId?: number): Promise<EpisodeRow[]>;
   listSubjects(): Promise<DashboardSubject[]>;
   setSubjectState(subjectId: number, state: Pick<SubjectRow, 'collectionType' | 'plannerMode' | 'completedAt'>): Promise<void>;
   listWishlist(query: string, year: number | null | 'unknown'): Promise<WishlistData>;
@@ -41,16 +42,18 @@ export type Repository = SyncRepository & {
     rollback: string;
     retryUntil: string;
   }): Promise<number>;
-  getNextOperation(): Promise<PendingOperation | null>;
+  getNextOperation(deferredKeys?: string[]): Promise<PendingOperation | null>;
   getOperation(id: number): Promise<PendingOperation | null>;
   listFailedOperations(): Promise<PendingOperation[]>;
   markOperationAttempt(id: number, updatedAt: string): Promise<void>;
+  checkpointOperation(id: number, payload: string): Promise<void>;
   rescheduleOperation(id: number, error: string, updatedAt: string): Promise<void>;
   completeOperation(id: number): Promise<void>;
-  failOperation(id: number, error: string, updatedAt: string): Promise<void>;
+  failOperation(id: number, error: string, updatedAt: string, state?: 'failed' | 'paused'): Promise<void>;
   retryOperation(id: number, retryUntil: string, updatedAt: string): Promise<void>;
   dismissFailedOperation(id: number, updatedAt: string): Promise<void>;
   countPendingOperations(): Promise<number>;
+  pendingSubjectIds(): number[];
 };
 
 export function createRepository(dbPath: string): Repository {
@@ -59,6 +62,15 @@ export function createRepository(dbPath: string): Repository {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   migrate(db);
+
+  const operationQuery = `select id, resource_key as resourceKey, kind, payload, rollback, attempts, state,
+    retry_until as retryUntil, created_at as createdAt, updated_at as updatedAt, last_error as lastError
+    from pending_operations`;
+  const setEpisodeWatched = db.transaction((episodeId: number, collectionType: 0 | 2) => {
+    const row = db.prepare(`update episodes set collection_type = ?, snoozed_until = null
+      where id = ? returning subject_id as subjectId`).get(collectionType, episodeId) as { subjectId: number } | undefined;
+    if (row) updateWatchedEpisodeCount(db, row.subjectId);
+  });
 
   return {
     close() {
@@ -191,8 +203,8 @@ export function createRepository(dbPath: string): Repository {
       }
     },
 
-    async listEpisodes() {
-      return selectEpisodes(db, '');
+    async listEpisodes(subjectId) {
+      return subjectId === undefined ? selectEpisodes(db, '') : selectEpisodes(db, 'where subject_id = ?', [subjectId]);
     },
 
     async listSubjectProgressEpisodes(subjectId) {
@@ -309,30 +321,26 @@ export function createRepository(dbPath: string): Repository {
       return Number(result.lastInsertRowid);
     },
 
-    async getNextOperation() {
+    async getNextOperation(deferredKeys = []) {
       return (db.prepare(
-        `select id, resource_key as resourceKey, kind, payload, rollback, attempts, state,
-                retry_until as retryUntil, created_at as createdAt, updated_at as updatedAt, last_error as lastError
-         from pending_operations
+        `${operationQuery}
          where state in ('queued', 'running')
+         and resource_key not in (select resource_key from pending_operations where state = 'paused')
+         ${deferredKeys.length ? `and resource_key not in (${placeholders(deferredKeys)})` : ''}
          order by id
          limit 1`
-      ).get() as PendingOperation | undefined) ?? null;
+      ).get(...deferredKeys) as PendingOperation | undefined) ?? null;
     },
 
     async getOperation(id) {
       return (db.prepare(
-        `select id, resource_key as resourceKey, kind, payload, rollback, attempts, state,
-                retry_until as retryUntil, created_at as createdAt, updated_at as updatedAt, last_error as lastError
-         from pending_operations where id = ?`
+        `${operationQuery} where id = ?`
       ).get(id) as PendingOperation | undefined) ?? null;
     },
 
     async listFailedOperations() {
       return db.prepare(
-        `select id, resource_key as resourceKey, kind, payload, rollback, attempts, state,
-                retry_until as retryUntil, created_at as createdAt, updated_at as updatedAt, last_error as lastError
-         from pending_operations where state = 'failed' order by id desc`
+        `${operationQuery} where state in ('failed','paused') order by id desc`
       ).all() as PendingOperation[];
     },
 
@@ -342,6 +350,10 @@ export function createRepository(dbPath: string): Repository {
          set attempts = attempts + 1, state = 'running', updated_at = ?, last_error = null
          where id = ?`
       ).run(updatedAt, id);
+    },
+
+    async checkpointOperation(id, payload) {
+      db.prepare("update pending_operations set payload = ? where id = ? and state = 'running'").run(payload, id);
     },
 
     async rescheduleOperation(id, error, updatedAt) {
@@ -354,23 +366,28 @@ export function createRepository(dbPath: string): Repository {
       db.prepare('delete from pending_operations where id = ?').run(id);
     },
 
-    async failOperation(id, error, updatedAt) {
+    async failOperation(id, error, updatedAt, state = 'failed') {
       db.prepare(
-        `update pending_operations set state = 'failed', updated_at = ?, last_error = ? where id = ?`
-      ).run(updatedAt, error, id);
+        `update pending_operations set state = ?, updated_at = ?, last_error = ? where id = ?`
+      ).run(state, updatedAt, error, id);
     },
 
     async retryOperation(id, retryUntil, updatedAt) {
       db.prepare(
         `update pending_operations
          set state = 'queued', attempts = 0, retry_until = ?, updated_at = ?, last_error = null
-         where id = ? and state = 'failed'`
+         where id = ? and state in ('failed','paused')`
       ).run(retryUntil, updatedAt, id);
     },
 
     async dismissFailedOperation(id, updatedAt) {
-      db.prepare("update pending_operations set state = 'dismissed', updated_at = ? where id = ? and state = 'failed'")
+      db.prepare("update pending_operations set state = 'dismissed', updated_at = ? where id = ? and state in ('failed','paused')")
         .run(updatedAt, id);
+    },
+
+    pendingSubjectIds() {
+      const keys = db.prepare("select distinct resource_key from pending_operations where state in ('queued', 'running', 'paused') and resource_key like 'subject:%'").pluck().all() as string[];
+      return keys.map(key => Number(key.slice('subject:'.length)));
     },
 
     async countPendingOperations() {
@@ -473,21 +490,11 @@ export function createRepository(dbPath: string): Repository {
     },
 
     async markEpisodeWatched(episodeId) {
-      const episode = selectEpisodes(db, 'where id = ?', [episodeId])[0] ?? null;
-      const markWatched = db.transaction(() => {
-        db.prepare('update episodes set collection_type = 2, snoozed_until = null where id = ?').run(episodeId);
-        if (episode) updateWatchedEpisodeCount(db, episode.subjectId);
-      });
-      markWatched();
+      setEpisodeWatched(episodeId, 2);
     },
 
     async markEpisodeUnwatched(episodeId) {
-      const episode = selectEpisodes(db, 'where id = ?', [episodeId])[0] ?? null;
-      const markUnwatched = db.transaction(() => {
-        db.prepare('update episodes set collection_type = 0, snoozed_until = null where id = ?').run(episodeId);
-        if (episode) updateWatchedEpisodeCount(db, episode.subjectId);
-      });
-      markUnwatched();
+      setEpisodeWatched(episodeId, 0);
     },
 
     async dismissEpisode(episodeId, dismissedAt) {
@@ -637,37 +644,28 @@ function selectSubjects(db: Database.Database, whereClause = '', params: unknown
 
 function selectDashboardSubjects(db: Database.Database, whereClause = '', params: unknown[] = []): DashboardSubject[] {
   const subjects = selectSubjects(db, whereClause, params);
-  const episodes = selectEpisodes(db, '');
-  const countsBySubject = new Map<number, number>();
+  if (subjects.length === 0) return [];
+  const filter = whereClause ? `where subject_id in (select id from subjects ${whereClause})` : '';
   const episodesBySubject = new Map<number, EpisodeRow[]>();
-  const mainEpisodesBySubject = new Map<number, EpisodeRow[]>();
-  const unwatchedEpisodesBySubject = new Map<number, EpisodeRow[]>();
-  for (const episode of episodes) {
-    const allSubjectEpisodes = episodesBySubject.get(episode.subjectId) ?? [];
-    allSubjectEpisodes.push(episode);
-    episodesBySubject.set(episode.subjectId, allSubjectEpisodes);
-    if (episode.episodeType !== 0) continue;
-
-    const subjectMainEpisodes = mainEpisodesBySubject.get(episode.subjectId) ?? [];
-    subjectMainEpisodes.push(episode);
-    mainEpisodesBySubject.set(episode.subjectId, subjectMainEpisodes);
-    if (episode.collectionType === 2) continue;
-
-    countsBySubject.set(episode.subjectId, (countsBySubject.get(episode.subjectId) ?? 0) + 1);
-    const subjectEpisodes = unwatchedEpisodesBySubject.get(episode.subjectId) ?? [];
-    subjectEpisodes.push(episode);
-    unwatchedEpisodesBySubject.set(episode.subjectId, subjectEpisodes);
+  for (const episode of selectEpisodes(db, filter, params)) {
+    const group = episodesBySubject.get(episode.subjectId);
+    if (group) group.push(episode);
+    else episodesBySubject.set(episode.subjectId, [episode]);
   }
+
   return subjects.map((subject) => {
     const progressEpisodes = progressEpisodesFor(subject, episodesBySubject.get(subject.id) ?? []);
+    const mainEpisodes = progressEpisodes.filter((episode) => episode.episodeType === 0);
+    const unwatched = progressEpisodes.filter((episode) => episode.collectionType !== 2);
+    const unwatchedMainEpisodes = unwatched.filter((episode) => episode.episodeType === 0);
     return {
       ...subject,
-      nextEpisode: progressEpisodes.find((episode) => episode.collectionType !== 2) ?? null,
-      mainEpisodes: (mainEpisodesBySubject.get(subject.id) ?? []).sort(compareEpisodeProgress),
+      nextEpisode: unwatched[0] ?? null,
+      mainEpisodes,
       progressEpisodes,
-      unwatchedMainEpisodeCount: countsBySubject.get(subject.id) ?? 0,
-      unwatchedProgressEpisodeCount: progressEpisodes.filter((episode) => episode.collectionType !== 2).length,
-      unwatchedMainEpisodes: (unwatchedEpisodesBySubject.get(subject.id) ?? []).sort(compareEpisodeProgress)
+      unwatchedMainEpisodeCount: unwatchedMainEpisodes.length,
+      unwatchedProgressEpisodeCount: unwatched.length,
+      unwatchedMainEpisodes
     };
   }).sort(compareSubjectNextEpisode);
 }
@@ -720,13 +718,6 @@ function compareSubjectNextEpisode(a: DashboardSubject, b: DashboardSubject): nu
     return 1;
   }
   return displaySubject(a).localeCompare(displaySubject(b), 'zh-Hans-CN');
-}
-
-function compareAirTime(a: string, b: string): number {
-  if (a && b) return a.localeCompare(b);
-  if (a) return -1;
-  if (b) return 1;
-  return 0;
 }
 
 function displaySubject(subject: SubjectRow): string {

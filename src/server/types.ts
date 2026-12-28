@@ -9,6 +9,9 @@ export type AuthStatus = {
   notificationsEnabled?: boolean;
   launchAgentInstalled?: boolean;
   runtimePlatform?: 'macOS' | 'Windows' | 'Linux' | 'Other';
+  authMode?: 'oauth' | 'personal';
+  reauthorizationRequired?: boolean;
+  expiresAt?: string | null;
 };
 
 export type BangumiCollectionType = 1 | 2 | 3 | 4 | 5;
@@ -51,8 +54,9 @@ export type SeasonCatalog = {
   available?: boolean;
 };
 
-export type UpcomingSeasonCandidate = {
-  subjectId: number;
+export type SeasonOffset = -1 | 0 | 1 | 2;
+
+export type SeasonPreview = {
   name: string;
   nameCn: string;
   image: string | null;
@@ -61,12 +65,19 @@ export type UpcomingSeasonCandidate = {
   normalPremiereDate: string;
   airTime: string;
   airWeekday: number | null;
+  extra?: boolean;
 };
+
+export type UpcomingSeasonCandidate = SeasonPreview & { subjectId: number };
 
 export type UpcomingSeasonCatalog = {
   seasonKey: string;
   available: boolean;
   entries: Map<number, UpcomingSeasonCandidate>;
+  previews?: SeasonPreview[];
+  matching?: boolean;
+  stale?: boolean;
+  sourceUrl?: string;
 };
 
 export type SeasonWindow = {
@@ -159,6 +170,7 @@ export type SyncRunDiagnostic = {
 };
 
 export type SyncDiagnostics = {
+  retryPending?: boolean;
   incremental: SyncRunDiagnostic | null;
   full: SyncRunDiagnostic | null;
   pendingOperations: number;
@@ -168,6 +180,7 @@ export type SyncDiagnostics = {
 export type DashboardEvent = {
   type: 'data' | 'error';
   subjectIds: number[];
+  syncStatus?: SyncStatus;
   scopes?: Array<'dashboard' | 'backlog' | 'held' | 'wishlist' | 'calendar' | 'search'>;
   error?: string;
 };
@@ -186,7 +199,7 @@ export type PendingOperation = {
   payload: string;
   rollback: string;
   attempts: number;
-  state: 'queued' | 'running' | 'failed' | 'dismissed';
+  state: 'queued' | 'running' | 'failed' | 'paused' | 'dismissed';
   retryUntil: string;
   createdAt: string;
   updatedAt: string;
@@ -219,17 +232,18 @@ export type WishlistData = {
   years: number[];
 };
 
-export type UpcomingSeasonItem = {
-  id: number;
-  name: string;
-  nameCn: string;
-  image: string | null;
-  url: string;
+export type SeasonMatchInput = {
   seasonKey: string;
-  sourceType: string;
-  normalPremiereDate: string;
-  airTime: string;
-  airWeekday: number | null;
+  matchKey: string;
+  subjectId: number | null;
+  previousSubjectId: number | null;
+};
+
+export type UpcomingSeasonItem = SeasonPreview & {
+  matchKey?: string;
+  manualMatch?: boolean;
+  id: number | null;
+  url: string;
   collectionType: BangumiCollectionType | null;
   action: 'add' | 'schedule' | null;
   actionLabel: string;
@@ -239,6 +253,9 @@ export type UpcomingSeasonItem = {
 export type UpcomingSeasonData = {
   seasonKey: string;
   available: boolean;
+  matching?: boolean;
+  stale?: boolean;
+  sourceUrl?: string;
   items: UpcomingSeasonItem[];
 };
 
@@ -278,7 +295,7 @@ export type BangumiCollectionPage = {
 
 export type BangumiEpisodeCollection = {
   type: number;
-  updated_at: number;
+  updated_at?: number;
   episode: {
     id: number;
     subject_id?: number;
@@ -398,7 +415,8 @@ export type CalendarDay = {
 export type BangumiClient = {
   getMe(): Promise<BangumiUser>;
   getCalendar(): Promise<CalendarDay[]>;
-  getAnimeCollections(username: string, type: 1 | 3 | 4, limit: number, offset: number): Promise<BangumiCollectionPage>;
+  getAnimeCollections(username: string, type: BangumiCollectionType, limit: number, offset: number): Promise<BangumiCollectionPage>;
+  getAnimeSubject?(subjectId: number): Promise<AnimeSearchSubject>;
   getSubjectCollection?(subjectId: number): Promise<BangumiSubjectCollection | null>;
   getSubjectEpisodes(subjectId: number, limit?: number, offset?: number): Promise<BangumiEpisodePage>;
   getBroadcastCatalog?(): Promise<BroadcastCatalog>;
@@ -444,6 +462,7 @@ export type SyncResult = {
   subjectsSynced: number;
   episodesSynced: number;
   subjectsFailed?: number;
+  failures?: Array<{ subjectId: number; subjectName: string; error: string }>;
   changedSubjectIds?: number[];
   mode?: SyncMode;
   durationMs?: number;
@@ -455,6 +474,7 @@ export type SyncProgress = {
 };
 
 export type SyncStatus = SyncProgress & {
+  retryPending?: boolean;
   state: 'idle' | 'running' | 'error';
   startedAt: string | null;
   completedAt: string | null;
@@ -469,6 +489,7 @@ export type OAuthManager = {
   getAuthStatus(): Promise<AuthStatus>;
   setPersonalAccessToken?(accessToken: string): Promise<void>;
   invalidateAccessToken?(rejectedToken?: string): Promise<void>;
+  maintainSession?(): Promise<void>;
 };
 
 export type DashboardService = {
@@ -478,7 +499,9 @@ export type DashboardService = {
   getHeldSubjects(): Promise<DashboardSubject[]>;
   getWishlist(query: string, year: number | null | 'unknown'): Promise<WishlistData>;
   getCalendar(): Promise<CalendarDay[]>;
-  getUpcomingSeason(): Promise<UpcomingSeasonData>;
+  getUpcomingSeason(offset?: SeasonOffset): Promise<UpcomingSeasonData>;
+  getAnimeSubject(subjectId: number): Promise<AnimeSearchSubject>;
+  saveSeasonMatch(input: SeasonMatchInput): Promise<void>;
   saveBroadcastOverride(input: Omit<BroadcastOverride, 'updatedAt'>): Promise<void>;
   deleteBroadcastOverride(subjectId: number): Promise<void>;
   syncNow(mode?: SyncMode): Promise<SyncResult>;
@@ -490,7 +513,8 @@ export type DashboardService = {
   subscribe(listener: (event: DashboardEvent) => void): () => void;
   markEpisodeWatched(episodeId: number): Promise<void>;
   markEpisodeUnwatched(episodeId: number): Promise<void>;
-  markSubjectEpisodesWatchedThrough(subjectId: number, episodeId: number): Promise<void>;
+  markSubjectEpisodesWatchedThrough(subjectId: number, episodeId: number): Promise<number[]>;
+  markSubjectEpisodesUnwatched(subjectId: number, episodeIds: number[]): Promise<void>;
   addSubjectToWatching(subjectId: number): Promise<SyncStatus>;
   addSubjectToWishlist(subjectId: number): Promise<SyncStatus>;
   addUpcomingToWishlist(subjectId: number): Promise<SyncStatus>;

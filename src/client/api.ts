@@ -1,4 +1,8 @@
-import type { AnimeSearchResult, AuthStatus, BacklogData, CalendarDay, DashboardData, DashboardSubject, EpisodeRow, SyncStatus, UpcomingSeasonData, WishlistData } from '../server/types.js';
+import type { MediaLibrary } from '../shared/media.js';
+import type { MikanResult } from '../server/mikan.js';
+export type { MediaFile, MediaLibrary } from '../shared/media.js';
+import type { DownloadAllResult, RssState } from '../server/rss-downloads.js';
+import type { AnimeSearchResult, AnimeSearchSubject, SeasonMatchInput, AuthStatus, BacklogData, CalendarDay, DashboardData, DashboardSubject, EpisodeRow, SeasonOffset, SyncStatus, UpcomingSeasonData, WishlistData } from '../server/types.js';
 
 async function api<T>(input: RequestInfo | URL, init?: RequestInit, retryOnInvalidToken = true): Promise<T> {
   const response = await request(input, init);
@@ -12,7 +16,7 @@ async function api<T>(input: RequestInfo | URL, init?: RequestInit, retryOnInval
     const message = typeof bodyError === 'string' && bodyError.trim()
       ? bodyError
       : response.statusText || `请求失败（HTTP ${response.status}）`;
-    throw new Error(message);
+    throw Object.assign(new Error(message), { status: response.status });
   }
   if (response.status === 204) {
     return undefined as T;
@@ -52,6 +56,65 @@ export async function getSubjectEpisodes(subjectId: number): Promise<EpisodeRow[
   return response.episodes;
 }
 
+export type SubjectRss = RssState;
+export type RssBinding = NonNullable<SubjectRss['binding']>;
+
+export function getSubjectMikan(subjectId: number, signal?: AbortSignal): Promise<MikanResult> {
+  return api<MikanResult>(`/api/subjects/${subjectId}/mikan`, { signal });
+}
+
+export function getMedia(signal?: AbortSignal): Promise<MediaLibrary> {
+  return api<MediaLibrary>('/api/media', { signal });
+}
+
+export function mediaUrl(id: string): string {
+  return `/api/media/${encodeURIComponent(id)}/stream`;
+}
+
+export function getPlaybackLink(id: string, series = false): Promise<{ url: string }> {
+  return api(`/api/media/${encodeURIComponent(id)}/link` + (series ? '?series=1' : ''), { method: 'POST' });
+}
+
+export function trashMedia(id: string): Promise<void> {
+  return api(`/api/media/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export function getSubjectRss(subjectId: number, signal?: AbortSignal): Promise<SubjectRss> {
+  return api<SubjectRss>(`/api/subjects/${subjectId}/rss`, { signal });
+}
+
+export function saveSubjectRss(subjectId: number, binding: RssBinding): Promise<SubjectRss> {
+  return api<SubjectRss>(`/api/subjects/${subjectId}/rss`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(binding)
+  });
+}
+
+export function downloadSubjectRssArticle(subjectId: number, articleId: string): Promise<void> {
+  return api<void>(`/api/subjects/${subjectId}/rss/download`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ articleId })
+  });
+}
+
+export function downloadSubjectRssEpisode(subjectId: number, url: string, episodeId: number): Promise<DownloadAllResult> {
+  return api<DownloadAllResult>(`/api/subjects/${subjectId}/rss/download-episode`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url, episodeId })
+  });
+}
+
+export function downloadAllSubjectRss(subjectId: number, url: string): Promise<DownloadAllResult> {
+  return api<DownloadAllResult>(`/api/subjects/${subjectId}/rss/download-all`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url })
+  });
+}
+
 export function getBacklog(): Promise<BacklogData> {
   return api<BacklogData>('/api/backlog');
 }
@@ -69,8 +132,20 @@ export function getCalendar(): Promise<CalendarDay[]> {
   return api<CalendarDay[]>('/api/calendar');
 }
 
-export function getUpcomingSeason(): Promise<UpcomingSeasonData> {
-  return api<UpcomingSeasonData>('/api/upcoming-season');
+export function getAnimeSubject(subjectId: number, signal: AbortSignal): Promise<AnimeSearchSubject> {
+  return api<AnimeSearchSubject>(`/api/upcoming-season/match?subjectId=${subjectId}`, { signal });
+}
+
+export function saveSeasonMatch(input: SeasonMatchInput): Promise<void> {
+  return api<void>('/api/upcoming-season/match', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input)
+  });
+}
+
+export function getUpcomingSeason(offset: SeasonOffset = 1): Promise<UpcomingSeasonData> {
+  return api<UpcomingSeasonData>('/api/upcoming-season' + (offset === 1 ? '' : `?offset=${offset}`));
 }
 
 export function saveBroadcastOverride(
@@ -136,18 +211,26 @@ export function markUnwatched(episodeId: number): Promise<void> {
   return api<void>(`/api/episodes/${episodeId}/unwatched`, { method: 'POST' });
 }
 
-export function markWatchedThrough(subjectId: number, episodeId: number): Promise<void> {
-  return api<void>(`/api/subjects/${subjectId}/watched-through`, {
+export function markWatchedThrough(subjectId: number, episodeId: number): Promise<void>;
+export function markWatchedThrough(subjectId: number, episodeId: number, includeChanges: true): Promise<{ episodeIds: number[] }>;
+export function markWatchedThrough(subjectId: number, episodeId: number, includeChanges?: true) {
+  return api<void | { episodeIds: number[] }>(`/api/subjects/${subjectId}/watched-through`, {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json'
-    },
-    body: JSON.stringify({ episodeId })
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ episodeId, includeChanges })
   });
 }
 
-export async function searchAnime(keyword: string): Promise<AnimeSearchResult[]> {
-  const response = await api<{ results: AnimeSearchResult[] }>(`/api/search/anime?q=${encodeURIComponent(keyword)}`);
+export function undoWatchedThrough(subjectId: number, episodeIds: number[]): Promise<void> {
+  return api<void>(`/api/subjects/${subjectId}/unwatched`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ episodeIds })
+  });
+}
+
+export async function searchAnime(keyword: string, signal?: AbortSignal): Promise<AnimeSearchResult[]> {
+  const response = await api<{ results: AnimeSearchResult[] }>(`/api/search/anime?q=${encodeURIComponent(keyword)}`, signal ? { signal } : undefined);
   return response.results;
 }
 

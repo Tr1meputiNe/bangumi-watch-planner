@@ -1,92 +1,62 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  dismissReminder,
   dropSubject,
   getSubjectEpisodes,
   holdSubject,
   markUnwatched,
   markWatched,
-  markWatchedThrough,
-  snoozeReminderUntilTomorrow
+  markWatchedThrough
 } from '../api.js';
+import SubjectRssPanel from '../SubjectRssPanel.js';
 import LongPressButton from '../LongPressButton.js';
 import WatchProgressGrid from '../WatchProgressGrid.js';
 import CoverImage from '../CoverImage.js';
 import { commitWithMotion, MotionValue, motionStyle } from '../motion.js';
-import type { BacklogData, DashboardData, DashboardSubject, DashboardSubjectSummary, EpisodeRow } from '../../server/types.js';
+import TodayView, { type TodayProps } from '../TodayView.js';
+import { useMedia } from '../Media.js';
+import type { DashboardSubjectSummary, EpisodeRow } from '../../server/types.js';
 import { displayEpisodeTitle, displaySubjectName } from '../../shared/format.js';
 
-type WatchingViewProps = {
-  mode: 'today' | 'watching';
-  dashboard: DashboardData;
-  backlog?: BacklogData | null;
-  backlogError?: string | null;
-  onRetryBacklog?(): Promise<void>;
-  disabled: boolean;
-  refreshVersion?: number;
-  onOpenBacklog?(): void;
-  onChanged(): Promise<void>;
-  onError(message: string): void;
+type ProgressActions = {
+  onWatchedThrough(episodeId: number): Promise<void>;
+  onWatched(episodeId: number): Promise<void>;
+  onUnwatched(episodeId: number): Promise<void>;
 };
 
-export default function WatchingView({
-  mode,
-  dashboard,
-  backlog,
-  backlogError,
-  onRetryBacklog,
-  disabled,
-  refreshVersion = 0,
-  onOpenBacklog,
-  onChanged,
-  onError
-}: WatchingViewProps) {
-  const [busyEpisodeId, setBusyEpisodeId] = useState<number | null>(null);
+type WatchingViewProps = TodayProps & {
+  mode: 'today' | 'watching';
+  refreshVersion?: number;
+};
+
+export default function WatchingView(props: WatchingViewProps) {
+  return props.mode === 'today' ? <TodayView {...props} /> : <WatchingList {...props} />;
+}
+
+function WatchingList({ dashboard, disabled, refreshVersion = 0, onChanged, onError }: WatchingViewProps) {
+  const [busyEpisode, setBusyEpisode] = useState(false);
   const [busySubjectId, setBusySubjectId] = useState<number | null>(null);
   const actionPending = useRef(false);
-  const [retryingBacklog, setRetryingBacklog] = useState(false);
-  const backlogRetryPending = useRef(false);
   const [hiddenSubjectIds, setHiddenSubjectIds] = useState<Set<number>>(new Set());
   const pendingEpisodes = dashboard.pendingEpisodes;
-  const [todayLabel, setTodayLabel] = useState(formatTodayLabel);
-  useEffect(() => {
-    if (mode !== 'today') return;
-    const update = () => setTodayLabel(formatTodayLabel());
-    update();
-    const timer = window.setInterval(update, 30_000);
-    window.addEventListener('focus', update);
-    return () => { window.clearInterval(timer); window.removeEventListener('focus', update); };
-  }, [mode]);
-  const actionsDisabled = disabled || busyEpisodeId !== null || busySubjectId !== null;
-  const recentSubjects = (backlog?.recent ?? []).slice(0, 3);
-  const subjectsById = useMemo(
-    () => new Map(dashboard.subjects.map((subject) => [subject.id, subject])),
-    [dashboard.subjects]
-  );
+  const actionsDisabled = disabled || busyEpisode || busySubjectId !== null;
   const pendingBySubject = useMemo(() => {
     const counts = new Map<number, number>();
     for (const episode of pendingEpisodes) counts.set(episode.subjectId, (counts.get(episode.subjectId) ?? 0) + 1);
     return counts;
   }, [pendingEpisodes]);
 
-  async function retryBacklog() {
-    if (!onRetryBacklog || disabled || backlogRetryPending.current) return;
-    backlogRetryPending.current = true;
-    setRetryingBacklog(true);
-    try {
-      await onRetryBacklog();
-    } catch (error) {
-      onError(error instanceof Error ? error.message : String(error));
-    } finally {
-      backlogRetryPending.current = false;
-      setRetryingBacklog(false);
-    }
+  function progressActions(subjectId: number): ProgressActions {
+    return {
+      onWatchedThrough: (id) => runEpisodeAction(() => markWatchedThrough(subjectId, id)),
+      onWatched: (id) => runEpisodeAction(() => markWatched(id)),
+      onUnwatched: (id) => runEpisodeAction(() => markUnwatched(id))
+    };
   }
 
-  async function runEpisodeAction(episodeId: number, action: () => Promise<unknown>) {
+  async function runEpisodeAction(action: () => Promise<void>) {
     if (disabled || actionPending.current) return;
     actionPending.current = true;
-    setBusyEpisodeId(episodeId);
+    setBusyEpisode(true);
     try {
       await action();
       await onChanged();
@@ -94,7 +64,7 @@ export default function WatchingView({
       onError(error instanceof Error ? error.message : String(error));
     } finally {
       actionPending.current = false;
-      setBusyEpisodeId(null);
+      setBusyEpisode(false);
     }
   }
 
@@ -120,68 +90,8 @@ export default function WatchingView({
   }
 
   return (
-    <div className={`workspace${mode === 'today' ? ' today-workspace' : ''}`}>
-      {mode === 'today' ? (
-        <header className="backlog-overview today-overview">
-          <div className="backlog-overview-copy">
-            <h1>今天</h1>
-            <p>{todayLabel}</p>
-          </div>
-          <dl className="backlog-overview-stats">
-            <div><dt>已播出待看</dt><dd><MotionValue value={pendingEpisodes.length}>{pendingEpisodes.length} 集</MotionValue></dd></div>
-          </dl>
-        </header>
-      ) : null}
-
-      {mode === 'today' ? <section className="panel backlog-panel" aria-label="今日追番">
-        <div className="panel-title">
-          <div><h2>今日追番</h2></div>
-          <strong><MotionValue value={pendingEpisodes.length} /></strong>
-        </div>
-        {pendingEpisodes.length > 0 ? (
-          <div className="episode-list">
-            {pendingEpisodes.map((episode, index) => (
-              <EpisodeItem
-                key={episode.id}
-                index={index}
-                episode={episode}
-                subject={subjectsById.get(episode.subjectId)}
-                disabled={actionsDisabled}
-                processing={busyEpisodeId === episode.id}
-                onWatched={() => void runEpisodeAction(episode.id, () => markWatched(episode.id))}
-                onSnooze={() => void runEpisodeAction(episode.id, () => snoozeReminderUntilTomorrow(episode.id))}
-                onDismiss={() => void runEpisodeAction(episode.id, () => dismissReminder(episode.id))}
-              />
-            ))}
-          </div>
-        ) : <div className="empty">没有已播出且未看的本篇集数。</div>}
-      </section> : null}
-
-      {mode === 'today' ? (
-        <section className="backlog-section today-recent" aria-label="接着看">
-          <header className="backlog-section-header">
-            <div><h2>接着看</h2></div>
-            {onOpenBacklog ? <button type="button" className="secondary" onClick={onOpenBacklog}>全部补番</button> : null}
-          </header>
-          {!backlog ? backlogError ? (
-            <div className="empty retryable">
-              <p role="alert">{backlogError}</p>
-              {onRetryBacklog ? <button type="button" className="secondary"
-                disabled={disabled || retryingBacklog} aria-busy={retryingBacklog}
-                onClick={() => void retryBacklog()}>重试观看记录</button> : null}
-            </div>
-          ) : <div className="empty" role="status">正在加载观看记录。</div>
-            : recentSubjects.length > 0 ? (
-              <div className="subject-list today-recent-list">
-                {recentSubjects.map((subject, index) => (
-                  <RecentSubject key={subject.id} subject={subject} index={index} />
-                ))}
-              </div>
-            ) : <div className="empty">暂无最近观看</div>}
-        </section>
-      ) : null}
-
-      {mode === 'watching' ? <section className="panel watching-panel" aria-label="在看动画">
+    <div className="workspace">
+      <section className="panel watching-panel" aria-label="在看动画">
         <div className="panel-title compact">
           <div><h2>在看动画</h2></div>
           <strong><MotionValue value={dashboard.subjects.length} /></strong>
@@ -196,39 +106,15 @@ export default function WatchingView({
               pendingCount={pendingBySubject.get(subject.id) ?? 0}
               disabled={actionsDisabled}
               refreshVersion={refreshVersion}
-              onWatchedThrough={(episodeId) => runEpisodeAction(episodeId, () => markWatchedThrough(subject.id, episodeId))}
-              onWatched={(episodeId) => runEpisodeAction(episodeId, () => markWatched(episodeId))}
-              onUnwatched={(episodeId) => runEpisodeAction(episodeId, () => markUnwatched(episodeId))}
+              {...progressActions(subject.id)}
               onHold={() => void runSubjectAction(subject.id, () => holdSubject(subject.id))}
               onDrop={() => void runSubjectAction(subject.id, () => dropSubject(subject.id))}
               onError={onError}
             />
           ))}
         </div>
-      </section> : null}
+      </section>
     </div>
-  );
-}
-
-function RecentSubject({ subject, index }: {
-  subject: DashboardSubject;
-  index: number;
-}) {
-  const title = displaySubjectName(subject.name, subject.nameCn);
-  const next = subject.nextEpisode;
-  return (
-    <article className="subject-row today-recent-row motion-item" style={motionStyle(index, `today-recent-${subject.id}`)}>
-      <a className="subject-cover" href={subject.url} target="_blank" rel="noreferrer" aria-label={title}>
-        <CoverImage src={subject.image} fallback={title} />
-      </a>
-      <div className="subject-detail">
-        <div className="subject-heading"><a href={subject.url} target="_blank" rel="noreferrer">{title}</a></div>
-        <p>已看 {subject.epStatus} / {subject.eps || '?'} 集</p>
-        {next ? <>
-          <p>下一集：第 {next.ep ?? next.sort} 集 · {displayEpisodeTitle(next.name, next.nameCn, next.sort)}</p>
-        </> : <p>暂无可继续的集数</p>}
-      </div>
-    </article>
   );
 }
 
@@ -250,14 +136,13 @@ function SubjectItem({
   pendingCount: number;
   disabled: boolean;
   refreshVersion: number;
-  onWatchedThrough: (episodeId: number) => Promise<void>;
-  onWatched: (episodeId: number) => Promise<void>;
-  onUnwatched: (episodeId: number) => Promise<void>;
   onHold: () => void;
   onDrop: () => void;
   onError: (message: string) => void;
-}) {
+} & ProgressActions) {
+  const media = useMedia();
   const [expanded, setExpanded] = useState(false);
+  const [rssOpen, setRssOpen] = useState(false);
   const [episodes, setEpisodes] = useState<EpisodeRow[] | null>(null);
   const [loadingEpisodes, setLoadingEpisodes] = useState(false);
   const [episodeError, setEpisodeError] = useState<string | null>(null);
@@ -325,18 +210,33 @@ function SubjectItem({
           <div className="progress-track" aria-hidden="true"><i style={{ width: `${progressPercent}%` }} /></div>
         </div>
         {subject.nextEpisode ? (
-          <p>下一集：{displayEpisodeTitle(subject.nextEpisode.name, subject.nextEpisode.nameCn, subject.nextEpisode.sort)} · {formatEpisodeAirdate(subject.nextEpisode.airdate, subject.nextEpisode.airTime)}</p>
+          <p>下一集：{displayEpisodeTitle(subject.nextEpisode.name, subject.nextEpisode.nameCn, subject.nextEpisode.sort)} · <span>{formatEpisodeAirdate(subject.nextEpisode.airdate, subject.nextEpisode.airTime)}</span></p>
         ) : <p>暂无未看的本篇集数</p>}
-        <button
-          type="button"
-          className="secondary episode-grid-toggle"
-          onClick={toggleEpisodes}
-          disabled={disabled}
-          aria-label={`${expanded ? '收起' : '查看'}${subjectTitle}集数`}
-          aria-expanded={expanded}
-        >
-          {expanded ? '收起集数' : '查看集数'}
-        </button>
+      </div>
+      <div className="watching-tools">
+        <div className="watching-actions">
+          <button
+            type="button"
+            className="secondary episode-grid-toggle"
+            onClick={toggleEpisodes}
+            disabled={disabled}
+            aria-label={`${expanded ? '收起' : '查看'}${subjectTitle}集数`}
+            aria-expanded={expanded}
+          >
+            {expanded ? '收起集数' : '查看集数'}
+          </button>
+          <button
+            type="button"
+            className="secondary subject-rss-toggle"
+            onClick={() => setRssOpen((current) => !current)}
+            disabled={disabled}
+            aria-label={`${subjectTitle} 下载与订阅`}
+            aria-expanded={rssOpen}
+            aria-controls={rssOpen ? `subject-rss-${subject.id}` : undefined}
+          >下载与订阅</button>
+          {media.available ? <button type="button" className="ghost" onClick={() => media.manage(subject.id)}>本地文件</button> : null}
+        </div>
+        {rssOpen ? <SubjectRssPanel id={`subject-rss-${subject.id}`} subjectId={subject.id} disabled={disabled} /> : null}
         {expanded && loadingEpisodes ? <p role="status">正在加载集数。</p> : null}
         {expanded && episodeError ? <div className="episode-load-error"><p role="alert">{episodeError}</p>
           <button type="button" className="secondary" disabled={disabled || loadingEpisodes} onClick={() => void loadEpisodes()}>重试加载集数</button></div> : null}
@@ -358,64 +258,8 @@ function SubjectItem({
   );
 }
 
-function EpisodeItem({
-  index,
-  episode,
-  subject,
-  disabled,
-  processing,
-  onWatched,
-  onSnooze,
-  onDismiss
-}: {
-  index: number;
-  episode: EpisodeRow;
-  subject?: DashboardSubjectSummary;
-  disabled: boolean;
-  processing: boolean;
-  onWatched: () => void;
-  onSnooze: () => void;
-  onDismiss: () => void;
-}) {
-  const subjectTitle = displaySubjectName(episode.subjectName, episode.subjectNameCn);
-
-  return (
-    <article className="episode-row motion-item" style={motionStyle(index, `pending-episode-${episode.id}`)}>
-      <a className="episode-visual" href={episode.subjectUrl} target="_blank" rel="noreferrer" aria-label={subjectTitle}>
-        <CoverImage src={subject?.image} fallback={subjectTitle} />
-        <span className="episode-index" title={formatEpisodeAirdate(episode.airdate, episode.airTime)}>
-          <span>{episode.airTime || episode.airdate.slice(5) || '--'}</span>
-          <strong>
-            {episode.airTime && episode.airdate ? <span className="episode-date">{episode.airdate.slice(5)}</span> : null}
-            <span className="episode-number">第 {episode.ep ?? episode.sort} 集</span>
-          </strong>
-        </span>
-      </a>
-      <div className="episode-main">
-        <a className="episode-subject" href={episode.subjectUrl} target="_blank" rel="noreferrer">{subjectTitle}</a>
-        <h3>{displayEpisodeTitle(episode.name, episode.nameCn, episode.sort)}</h3>
-        <a href={episode.subjectUrl} target="_blank" rel="noreferrer">打开 Bangumi</a>
-      </div>
-      <div className="episode-actions">
-        <button type="button" onClick={onWatched} disabled={disabled}>{processing ? '处理中' : '已看'}</button>
-        <button type="button" className="secondary" onClick={onSnooze} disabled={disabled}>明天再看</button>
-        <button type="button" className="ghost" onClick={onDismiss} disabled={disabled}>忽略</button>
-      </div>
-    </article>
-  );
-}
-
 function formatEpisodeAirdate(airdate: string, airTime = ''): string {
   if (airdate && airTime) return `播出时间：${airdate} ${airTime}`;
   if (airdate) return `播出日期：${airdate} · 具体时间未知`;
   return '播出时间未知';
-}
-
-function formatTodayLabel(): string {
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    month: 'long',
-    day: 'numeric',
-    weekday: 'long'
-  }).format(new Date()).replace('星期', ' · 星期');
 }

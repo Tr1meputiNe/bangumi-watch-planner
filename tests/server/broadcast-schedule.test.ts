@@ -50,7 +50,106 @@ function bangumiData(items: ReturnType<typeof dataItem>[]) {
   return { items };
 }
 
+const upcomingCard = '<div style="float:left"><div class="future_div"><p class="future_type_a">原创</p><p class="future_date">2026秋</p><img data-src="501.jpg"></div><div><table class="future_table"><tr><td class="future_title_">新番一</td></tr></table></div></div>';
+
 describe('broadcast schedule', () => {
+  const winterDetails = `<div style="float:left"><img data-src="winter.jpg"></div><div><table>
+    <tr><td><p class="title_cn_r2">冬季<br>新作</p><p class="title_jp_r1">Winter Series</p></td>
+    <td class="type_b_r">漫画改编</td><td><p class="broadcast_r">12/31周四深夜</p></td></tr>
+  </table></div>`;
+
+  it('shows winter details without a weekly grid or an ID after the station moves to spring', async () => {
+    const fetcher: typeof fetch = async (url) => {
+      if (String(url).includes('202701')) return new Response(winterDetails);
+      if (String(url).includes('/new/')) return new Response(upcomingCard.replace('2026秋', '2027春'));
+      return new Response('', { status: 503 });
+    };
+    const catalog = await fetchYucUpcomingCatalog(fetcher, 'test', '2027Q1');
+    expect(catalog.entries.size).toBe(0);
+    expect(catalog.previews).toEqual([expect.objectContaining({
+      name: 'Winter Series', nameCn: '冬季 新作', sourceType: '漫画改编', image: 'winter.jpg',
+      normalPremiereDate: '2026-12-31', airWeekday: 4, airTime: ''
+    })]);
+  });
+
+  it('keeps supplementary shorts separate and excludes other season labels and placeholders', () => {
+    const short = upcomingCard.replace('2026秋', '泡面番');
+    const catalog = parseYucUpcomingSeason('', '2027Q1', {}, winterDetails + short + upcomingCard.replace('新番一', '另季'));
+    expect(catalog.previews).toHaveLength(2);
+    expect(catalog.previews?.[1]).toMatchObject({ nameCn: '新番一', extra: true, sourceType: '泡面番' });
+  });
+
+  it('matches a January title by its original name without the station and rejects an older namesake', async () => {
+    const fetcher: typeof fetch = async (url) => {
+      if (String(url).includes('202701')) return new Response(winterDetails);
+      if (String(url).includes('unpkg.com')) return Response.json(bangumiData([
+        dataItem(91, 'Winter Series', [], '2024-01-05T12:00:00Z'),
+        dataItem(92, 'Winter Series', [], '2027-01-07T12:00:00Z')
+      ]));
+      return new Response('', { status: 404 });
+    };
+    const catalog = await fetchYucUpcomingCatalog(fetcher, 'test', '2027Q1');
+    expect([...catalog.entries.keys()]).toEqual([92]);
+    expect(catalog.available).toBe(true);
+  });
+
+  it('deduplicates the station and detail cards, keeps other announcements and excludes comments', async () => {
+    const station = upcomingCard.replace('2026秋', '2027冬');
+    const fetcher: typeof fetch = async (url) => {
+      if (String(url).includes('202701')) return new Response(winterDetails + '<!--' + winterDetails.replace('winter.jpg','hidden.jpg').replace('冬季','隐藏') + '-->');
+      if (String(url).includes('/new/')) return new Response(station + station.replace('新番一', '冬季新作').replace('501.jpg','alt.jpg'));
+      return new Response('', { status: 404 });
+    };
+    const catalog = await fetchYucUpcomingCatalog(fetcher, 'test', '2027Q1');
+    expect(catalog.previews?.map((item) => item.nameCn)).toEqual(['冬季 新作', '新番一']);
+  });
+  it.each(['headers', 'body'] as const)('bounds optional metadata requests that stall while reading %s', async (phase) => {
+    const controllers: AbortController[] = [];
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+      const controller = new AbortController();
+      controllers.push(controller);
+      return controller.signal;
+    });
+    const fetcher = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (!init?.signal) return Promise.reject(new Error('missing metadata timeout'));
+      const signal = init.signal;
+      if (phase === 'headers') return new Promise<never>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      return Promise.resolve(new Response(new ReadableStream({
+        start(stream) {
+          signal.addEventListener('abort', () => stream.error(signal.reason), { once: true });
+        }
+      })));
+    });
+    try {
+      const pending = fetchBroadcastCatalog(fetcher, 'test', new Date('2026-07-18T00:00:00Z'));
+      expect(fetcher.mock.calls.every(([, init]) => init?.signal instanceof AbortSignal)).toBe(true);
+      await Promise.resolve();
+      controllers.slice().forEach((controller) => controller.abort(new DOMException('timed out', 'TimeoutError')));
+      await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(10));
+      controllers.slice(5).forEach((controller) => controller.abort(new DOMException('timed out', 'TimeoutError')));
+      expect((await pending).seasonWindow.authoritative).toBe(false);
+      expect(timeout).toHaveBeenCalledWith(5_000);
+    } finally { timeout.mockRestore(); }
+  });
+
+  it('retries transient metadata HTTP errors once and does not retry a missing quarter', async () => {
+    let currentAttempts = 0;
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('unpkg.com')) return Response.json(bangumiData([dataItem(101, 'Current', ['本季作品'], '2026-07-04T12:00:00Z')]));
+      if (url === 'https://yuc.wiki/202607/') return ++currentAttempts === 1
+        ? new Response('', { status: 503 })
+        : new Response(yucPage([{ weekday: '周六', time: '21:00', title: '本季作品', jp: 'Current', cover: 'current.jpg', premiere: '7/4周六晚间' }]));
+      return new Response('', { status: 404 });
+    });
+    const catalog = await fetchBroadcastCatalog(fetcher, 'test', new Date('2026-07-18T00:00:00Z'));
+    expect(catalog.seasonWindow.authoritative).toBe(true);
+    expect(currentAttempts).toBe(2);
+    expect(fetcher.mock.calls.filter(([url]) => url === 'https://yuc.wiki/202610/')).toHaveLength(1);
+  });
+
   it('maps Yuc titles to Bangumi IDs and normalizes Chinese 30-hour times', () => {
     const catalog = parseYucWikiSeason(yucPage([
       { weekday: '周六', time: '25:30', title: '花织同学转生后还是想干架', jp: '花織さんは転生しても喧嘩がしたい', cover: 'new.jpg', premiere: '7/11周六深夜' },
@@ -106,7 +205,7 @@ describe('broadcast schedule', () => {
 
   it('filters the Yuc new-anime station to the requested quarter and keeps only Bangumi matches', () => {
     const html = `
-      <div style="float:left"><div class="future_div"><p class="future_type_a">原创</p><p class="future_date">2026秋</p><img data-src="501.jpg"></div><div><table class="future_table"><tr><td class="future_title_">新番一</td></tr></table></div></div>
+      ${upcomingCard}
       <div style="float:left"><div class="future_div"><p class="future_type_b">漫改</p><p class="future_date_">2026秋</p><img data-src="missing.jpg"></div><div><table class="future_table"><tr><td class="future_title__">尚未收录</td></tr></table></div></div>
       <div style="float:left"><div class="future_div"><p class="future_type_c">小说改</p><p class="future_date">2027冬</p><img data-src="future.jpg"></div><div><table class="future_table"><tr><td class="future_title_">更远季度</td></tr></table></div></div>
     `;
@@ -131,47 +230,42 @@ describe('broadcast schedule', () => {
     }]);
   });
 
+  it('prefers an exact index match over an unrelated title and never guesses between namesakes', () => {
+    const items = [
+      dataItem(502, 'Unrelated', ['其他作品'], '2026-10-06T12:00:00Z'),
+      dataItem(501, 'Upcoming One', ['新番一'], '2026-10-06T12:00:00Z')
+    ];
+    const catalog = parseYucUpcomingSeason(upcomingCard, '2026Q4', { items });
+    expect([...catalog.entries.keys()]).toEqual([501]);
+    items.push(dataItem(503, 'Namesake', ['新番一'], '2026-10-07T12:00:00Z'));
+    const ambiguous = parseYucUpcomingSeason(upcomingCard, '2026Q4', { items });
+    expect(ambiguous.entries.size).toBe(0);
+    expect(ambiguous.previews).toHaveLength(1);
+  });
+
   it('uses the dedicated Yuc station for candidates and the quarterly page for weekly slots', async () => {
-    const urls: string[] = [];
-    const fetch = vi.fn(async (url: string) => {
-      urls.push(url);
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
       if (url === 'https://unpkg.com/bangumi-data@0.3/dist/data.json') {
-        return { ok: true, json: async () => bangumiData([]) };
+        return Response.json(bangumiData([dataItem(501, 'Upcoming One', ['新番一（Bangumi）'], '2026-10-06T12:00:00Z')]));
       }
-      if (url === 'http://yuc.wiki/new/') {
-        return {
-          ok: true,
-          text: async () => '<div style="float:left"><div class="future_div"><p class="future_type_a">原创</p><p class="future_date">2026秋</p><img data-src="501.jpg"></div><div><table class="future_table"><tr><td class="future_title_">新番一</td></tr></table></div></div>'
-        };
+      if (url === 'https://yuc.wiki/new/') return new Response(upcomingCard);
+      if (url === 'https://yuc.wiki/202610/') {
+        return new Response(yucPage([
+          { weekday: '周一', time: '25:30', title: '新番一', jp: 'Upcoming One', cover: '501.jpg', premiere: '10/5周一深夜' }
+        ]));
       }
-      if (url === 'http://yuc.wiki/202610/') {
-        return {
-          ok: true,
-          text: async () => yucPage([
-            { weekday: '周一', time: '25:30', title: '新番一', jp: 'Upcoming One', cover: '501.jpg', premiere: '10/5周一深夜' }
-          ])
-        };
-      }
-      return { ok: false };
+      return new Response(null, { status: 404 });
     });
 
     const catalog = await fetchYucUpcomingCatalog(
-      fetch as typeof globalThis.fetch,
+      fetch,
       'tester/bangumi-watch-planner',
-      '2026Q4',
-      async () => [{
-        id: 501,
-        name: 'Upcoming One',
-        nameCn: '新番一（Bangumi）',
-        airDate: '2026-10-06',
-        eps: 12,
-        image: null,
-        url: 'https://bgm.tv/subject/501'
-      }]
+      '2026Q4'
     );
 
-    expect(urls).toContain('http://yuc.wiki/new/');
-    expect(urls).toContain('http://yuc.wiki/202610/');
+    const urls = fetch.mock.calls.map(([url]) => url);
+    expect(urls).toContain('https://yuc.wiki/new/');
+    expect(urls).toContain('https://yuc.wiki/202610/');
     expect(catalog.entries.get(501)).toMatchObject({
       normalPremiereDate: '2026-10-06',
       airTime: '01:30',
@@ -224,73 +318,60 @@ describe('broadcast schedule', () => {
   });
 
   it('fetches previous, current, and next Yuc quarters for the broadcast catalog', async () => {
-    const urls: string[] = [];
-    const fetch = vi.fn(async (url: string) => {
-      urls.push(url);
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
       if (url === 'https://unpkg.com/bangumi-data@0.3/dist/data.json') {
-        return {
-          ok: true,
-          json: async () => bangumiData([
-            dataItem(101, '今期作品', ['本季作品'], '2026-07-04T16:00:00.000Z'),
-            dataItem(303, '前期作品', ['上季作品'], '2026-04-04T12:00:00.000Z')
-          ])
-        };
+        return Response.json(bangumiData([
+          dataItem(101, '今期作品', ['本季作品'], '2026-07-04T16:00:00.000Z'),
+          dataItem(303, '前期作品', ['上季作品'], '2026-04-04T12:00:00.000Z')
+        ]));
       }
-      if (url === 'http://yuc.wiki/202607/') {
-        return {
-          ok: true,
-          text: async () => yucPage([
-            { weekday: '周六', time: '25:00', title: '本季作品', jp: '今期作品', cover: 'current.jpg', premiere: '7/4周六深夜' }
-          ])
-        };
+      if (url === 'https://yuc.wiki/202607/') {
+        return new Response(yucPage([
+          { weekday: '周六', time: '25:00', title: '本季作品', jp: '今期作品', cover: 'current.jpg', premiere: '7/4周六深夜' }
+        ]));
       }
-      if (url === 'http://yuc.wiki/202604/') {
-        return {
-          ok: true,
-          text: async () => yucPage([
-            { weekday: '周六', time: '21:00', title: '上季作品', jp: '前期作品', cover: 'previous.jpg', premiere: '4/4周六晚间' }
-          ])
-        };
+      if (url === 'https://yuc.wiki/202604/') {
+        return new Response(yucPage([
+          { weekday: '周六', time: '21:00', title: '上季作品', jp: '前期作品', cover: 'previous.jpg', premiere: '4/4周六晚间' }
+        ]));
       }
       if (url === 'https://bgm.tv/index/99544') {
-        return {
-          ok: true,
-          text: async () => '<li id="item_101"><div class="text">2026年7月4日星期六25:30</div></li>'
-        };
+        return new Response('<li id="item_101"><div class="text">2026年7月4日星期六25:30</div></li>');
       }
-      return { ok: false };
+      return new Response(null, { status: 404 });
     });
 
     const catalog = await fetchBroadcastCatalog(
-      fetch as typeof globalThis.fetch,
+      fetch,
       'tester/bangumi-watch-planner',
       new Date('2026-07-01T00:30:00+08:00')
     );
 
-    expect(urls.filter((url) => url.startsWith('http://yuc.wiki/'))).toEqual([
-      'http://yuc.wiki/202607/',
-      'http://yuc.wiki/202604/',
-      'http://yuc.wiki/202610/'
+    const urls = fetch.mock.calls.map(([url]) => String(url));
+    expect(urls.filter((url) => url.startsWith('https://yuc.wiki/'))).toEqual([
+      'https://yuc.wiki/202607/',
+      'https://yuc.wiki/202604/',
+      'https://yuc.wiki/202610/'
     ]);
     expect(catalog.schedules.get(101)).toEqual({ airDate: '2026-07-05', airTime: '01:00', dayOffset: 1, source: 'Yuc Wiki' });
     expect([...catalog.seasonWindow.activeSubjectIds]).toEqual([101, 303]);
   });
 
   it('starts the next quarter from its earliest normal Yuc broadcast before the calendar quarter changes', async () => {
-    const fetch = vi.fn(async (url: string) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
       if (url === 'https://unpkg.com/bangumi-data@0.3/dist/data.json') {
-        return { ok: true, json: async () => bangumiData([
+        return Response.json(bangumiData([
           dataItem(202, '前期作品', ['上季作品'], '2026-04-04T12:00:00.000Z'),
           dataItem(303, '今期作品', ['本季作品'], '2026-07-04T12:00:00.000Z')
-        ]) };
+        ]));
       }
-      if (url === 'http://yuc.wiki/202604/') return { ok: true, text: async () => yucPage([{ weekday: '周六', time: '21:00', title: '上季作品', jp: '前期作品', cover: 'old.jpg', premiere: '4/4周六晚间' }]) };
-      if (url === 'http://yuc.wiki/202607/') return { ok: true, text: async () => yucPage([{ weekday: '周六', time: '21:00', title: '本季作品', jp: '今期作品', cover: 'new.jpg', premiere: '6/27周六晚间' }]) };
-      return { ok: false };
+      if (url === 'https://yuc.wiki/202604/') return new Response(yucPage([{ weekday: '周六', time: '21:00', title: '上季作品', jp: '前期作品', cover: 'old.jpg', premiere: '4/4周六晚间' }]));
+      if (url === 'https://yuc.wiki/202607/') return new Response(yucPage([{ weekday: '周六', time: '21:00', title: '本季作品', jp: '今期作品', cover: 'new.jpg', premiere: '6/27周六晚间' }]));
+      return new Response(null, { status: 404 });
     });
 
     const catalog = await fetchBroadcastCatalog(
-      fetch as typeof globalThis.fetch,
+      fetch,
       'tester/bangumi-watch-planner',
       new Date('2026-06-27T20:00:00+08:00')
     );
@@ -302,25 +383,20 @@ describe('broadcast schedule', () => {
   });
 
   it('marks a partial Yuc fetch as non-authoritative even when the other quarter has entries', async () => {
-    const fetch = vi.fn(async (url: string) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
       if (url === 'https://unpkg.com/bangumi-data@0.3/dist/data.json') {
-        return { ok: true, json: async () => bangumiData([dataItem(303, '前期作品', ['上季作品'], '2026-04-04T12:00:00.000Z')]) };
+        return Response.json(bangumiData([dataItem(303, '前期作品', ['上季作品'], '2026-04-04T12:00:00.000Z')]));
       }
-      if (url === 'http://yuc.wiki/202607/') return { ok: false };
-      if (url === 'http://yuc.wiki/202604/') {
-        return {
-          ok: true,
-          text: async () => yucPage([
-            { weekday: '周六', time: '21:00', title: '上季作品', jp: '前期作品', cover: 'previous.jpg', premiere: '4/4周六晚间' }
-          ])
-        };
+      if (url === 'https://yuc.wiki/202604/') {
+        return new Response(yucPage([
+          { weekday: '周六', time: '21:00', title: '上季作品', jp: '前期作品', cover: 'previous.jpg', premiere: '4/4周六晚间' }
+        ]));
       }
-      if (url === 'https://bgm.tv/index/99544') return { ok: false };
-      return { ok: false };
+      return new Response(null, { status: 404 });
     });
 
     const catalog = await fetchBroadcastCatalog(
-      fetch as typeof globalThis.fetch,
+      fetch,
       'tester/bangumi-watch-planner',
       new Date('2026-07-10T12:00:00+08:00')
     );
@@ -332,51 +408,39 @@ describe('broadcast schedule', () => {
   it('prefers Yuc Wiki Shanghai schedules and falls back to Bangumi sources', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-07-18T12:00:00+08:00'));
-    const fetch = vi.fn(async (url: string) => {
-      if (url === 'http://yuc.wiki/202607/') {
-        return {
-          ok: true,
-          text: async () => yucPage([
-            { weekday: '周六', time: '25:30', title: '花织同学转生后还是想干架', jp: '花織さんは転生しても喧嘩がしたい', cover: 'hanaori.jpg', premiere: '7/11周六深夜' },
-            { weekday: '周六', time: '24:00', title: '穹庐下的魔女', jp: '天幕のジャードゥーガル', cover: 'witch.jpg', premiere: '7/4周六深夜' }
-          ])
-        };
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+      if (url === 'https://yuc.wiki/202607/') {
+        return new Response(yucPage([
+          { weekday: '周六', time: '25:30', title: '花织同学转生后还是想干架', jp: '花織さんは転生しても喧嘩がしたい', cover: 'hanaori.jpg', premiere: '7/11周六深夜' },
+          { weekday: '周六', time: '24:00', title: '穹庐下的魔女', jp: '天幕のジャードゥーガル', cover: 'witch.jpg', premiere: '7/4周六深夜' }
+        ]));
       }
-      if (url === 'http://yuc.wiki/202604/') {
-        return {
-          ok: true,
-          text: async () => yucPage([
-            { weekday: '周六', time: '21:00', title: '上季作品', jp: '前期作品', cover: 'previous.jpg', premiere: '4/4周六晚间' }
-          ])
-        };
+      if (url === 'https://yuc.wiki/202604/') {
+        return new Response(yucPage([
+          { weekday: '周六', time: '21:00', title: '上季作品', jp: '前期作品', cover: 'previous.jpg', premiere: '4/4周六晚间' }
+        ]));
       }
       if (url === 'https://bgm.tv/index/99544') {
-        return {
-          ok: true,
-          text: async () => `
-            <li id="item_255209"><div class="text">2026年7月5日星期日23:00</div></li>
-            <li id="item_495291"><div class="text">2026年7月5日星期日24:30</div></li>
-            <li id="item_501963"><div class="text">2026年7月4日星期六20:00、20:30 1、2话连续放送<br />2026年7月12日星期日24:00 第3话以后</div></li>
-            <li id="item_538760"><div class="text">2026年7月4日星期六21:00<br />2026年6月27日星期六21:30先行配信</div></li>
-            <li id="item_587109"><div class="text">2026年7月11日星期六26:00</div></li>
-            <li id="item_602733"><div class="text">2026年7月4日星期六26:38</div></li>
-            <li id="item_552533"><div class="text">2026年7月4日星期六23:30</div></li>
-          `
-        };
+        return new Response(`
+          <li id="item_255209"><div class="text">2026年7月5日星期日23:00</div></li>
+          <li id="item_495291"><div class="text">2026年7月5日星期日24:30</div></li>
+          <li id="item_501963"><div class="text">2026年7月4日星期六20:00、20:30 1、2话连续放送<br />2026年7月12日星期日24:00 第3话以后</div></li>
+          <li id="item_538760"><div class="text">2026年7月4日星期六21:00<br />2026年6月27日星期六21:30先行配信</div></li>
+          <li id="item_587109"><div class="text">2026年7月11日星期六26:00</div></li>
+          <li id="item_602733"><div class="text">2026年7月4日星期六26:38</div></li>
+          <li id="item_552533"><div class="text">2026年7月4日星期六23:30</div></li>
+        `);
       }
-      return {
-        ok: true,
-        json: async () => bangumiData([
-          dataItem(123, '数据来源作品', ['数据来源作品'], '2026-07-01T01:00:00.000Z'),
-          dataItem(255209, '二十世紀電氣目録', ['二十世纪电气目录'], '2026-07-05T01:00:00.000Z'),
-          dataItem(587109, '花織さんは転生しても喧嘩がしたい', ['花织同学转生后还是想干架'], '2026-07-11T17:00:00.000Z'),
-          dataItem(552533, '天幕のジャードゥーガル', ['穹庐下的魔女'], '2026-07-04T15:00:00.000Z'),
-          dataItem(999, '前期作品', ['上季作品'], '2026-04-04T12:00:00.000Z')
-        ])
-      };
+      return Response.json(bangumiData([
+        dataItem(123, '数据来源作品', ['数据来源作品'], '2026-07-01T01:00:00.000Z'),
+        dataItem(255209, '二十世紀電氣目録', ['二十世纪电气目录'], '2026-07-05T01:00:00.000Z'),
+        dataItem(587109, '花織さんは転生しても喧嘩がしたい', ['花织同学转生后还是想干架'], '2026-07-11T17:00:00.000Z'),
+        dataItem(552533, '天幕のジャードゥーガル', ['穹庐下的魔女'], '2026-07-04T15:00:00.000Z'),
+        dataItem(999, '前期作品', ['上季作品'], '2026-04-04T12:00:00.000Z')
+      ]));
     });
 
-    const times = await fetchBroadcastTimes(fetch as typeof globalThis.fetch, 'tester/bangumi-watch-planner');
+    const times = await fetchBroadcastTimes(fetch, 'tester/bangumi-watch-planner');
 
     expect(times.get(123)).toEqual({ airDate: '', airTime: '09:00', dayOffset: 0, source: 'Bangumi Data' });
     expect(times.get(255209)).toEqual({ airDate: '2026-07-05', airTime: '22:00', dayOffset: 0, source: 'Bangumi Index' });

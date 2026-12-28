@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { BangumiApiError } from '../../src/server/bangumi-client.js';
 import { createDashboardService } from '../../src/server/dashboard.js';
 import { createRepository, type Repository } from '../../src/server/db.js';
 import { buildSeasonWindow } from '../../src/server/season-window.js';
@@ -26,7 +27,7 @@ describe('collection sync integration', () => {
     ['missing', undefined],
     ['empty', async () => emptyCatalog('2026-07-17')],
     ['partial', async () => partialCatalog('2026-07-17')]
-  ] as const)('preserves existing data when the authoritative season catalog is %s', async (_case, getBroadcastCatalog) => {
+  ] as const)('preserves planning data and still syncs progress when the season catalog is %s', async (_case, getBroadcastCatalog) => {
     await repository.upsertSubject({
       ...subjectWrite(101, 3),
       plannerMode: 'seasonal',
@@ -42,17 +43,18 @@ describe('collection sync integration', () => {
     });
     const upsertSubject = vi.spyOn(repository, 'upsertSubject');
     const replaceBacklogTasks = vi.spyOn(repository, 'replaceBacklogTasks');
-    const getAnimeCollections = vi.fn(async () => ({ total: 1, data: [collection(101, 3)] }));
+    const getAnimeCollections = vi.fn(async (_username, type) => ({ total: type === 3 ? 1 : 0, data: type === 3 ? [collection(101, 3)] : [] }));
     const client = clientFor({ 1: [], 3: [], 4: [] }, catalogFor('2026-07-17'), {
       getAnimeCollections,
-      getBroadcastCatalog
+      getBroadcastCatalog,
+      getSubjectEpisodes: async () => ({ total: 1, data: [{ ...episodeCollection(1010, 101, 1), type: 2 }] })
     });
 
     await expect(syncAnimeCollections({ username: 'sai', client, repository, today: '2026-07-17' }))
-      .rejects.toThrow(/authoritative season window/i);
+      .resolves.toMatchObject({ subjectsSynced: 1, episodesSynced: 1 });
 
-    expect(getAnimeCollections).not.toHaveBeenCalled();
-    expect(upsertSubject).not.toHaveBeenCalled();
+    expect(getAnimeCollections).toHaveBeenCalledTimes(3);
+    expect(upsertSubject).toHaveBeenCalledOnce();
     expect(replaceBacklogTasks).not.toHaveBeenCalled();
     await expect(repository.getSubject(101)).resolves.toMatchObject({
       collectionType: 3,
@@ -60,6 +62,7 @@ describe('collection sync integration', () => {
       seasonKey: '2026Q3',
       seasonKind: 'new'
     });
+    expect(await repository.listSubjectProgressEpisodes(101)).toEqual([expect.objectContaining({ id: 1010, collectionType: 2 })]);
     await expect(repository.listBacklogTasks('2026-07-20', '2026-07-20')).resolves.toEqual([
       expect.objectContaining({ episodeId: 1010, plannedDate: '2026-07-20' })
     ]);
@@ -89,6 +92,132 @@ describe('collection sync integration', () => {
     await expect(repository.getSubject(999)).resolves.toMatchObject({ collectionType: 2, completedAt: '2026-07-01T00:00:00+08:00' });
     expect(client.getSubjectEpisodes).not.toHaveBeenCalledWith(201, expect.anything(), expect.anything());
     expect(setSubjectCollectionType).not.toHaveBeenCalled();
+  });
+
+  it.each(['full', 'incremental'] as const)('automatically starts current-season wishes and syncs their episodes in %s mode', async (mode) => {
+    const setSubjectCollectionType = vi.fn();
+    const client = clientFor({
+      1: [collection(101, 1), collection(102, 1), collection(203, 1), collection(201, 1, 12, '2024-10-03'), collection(202, 1, 12, '2026-10-03')],
+      3: [],
+      4: [collection(401, 4)]
+    }, catalogFor('2026-07-17'), { setSubjectCollectionType });
+
+    const result = await syncAnimeCollections({ username: 'sai', client, repository, today: '2026-07-17', mode });
+
+    expect(setSubjectCollectionType.mock.calls).toEqual([[101, 3], [102, 3]]);
+    for (const [id, seasonKind] of [[101, 'new'], [102, 'continuing']] as const) {
+      expect(await repository.getSubject(id)).toMatchObject({ collectionType: 3, plannerMode: 'seasonal', seasonKey: '2026Q3', seasonKind });
+      expect(await repository.listSubjectProgressEpisodes(id)).toHaveLength(1);
+    }
+    for (const id of [201, 202, 203]) {
+      expect(await repository.getSubject(id)).toMatchObject({ collectionType: 1, plannerMode: null });
+      expect(client.getSubjectEpisodes).not.toHaveBeenCalledWith(id, expect.anything(), expect.anything());
+    }
+    expect(await repository.getSubject(401)).toMatchObject({ collectionType: 4 });
+    expect(await repository.getSetting('auto_watch_queue')).toBe('[]');
+    expect(result).toMatchObject({ subjectsSynced: 6, episodesSynced: 3 });
+  });
+
+  it('starts a reserved early premiere on its air date even with unchanged winter wishlist data', async () => {
+    const catalog = { schedules: new Map(), seasonWindow: buildSeasonWindow('2026-12-26',
+      seasonCatalog('2026Q4', [seasonEntry(101, '2026Q4', 'new', '2026-10-03')]), seasonCatalog('2026Q3', [])) };
+    const early = collection(501, 1, 18, '2026-12-27');
+    const upcoming = collection(502, 1, 12, '2027-01-06');
+    const other = collection(503, 1, 12, '2026-12-27');
+    const queued = [501, 502, 504].map(subjectId => ({ subjectId, seasonKey: '2027Q1' }));
+    await repository.setSetting('auto_watch_queue', JSON.stringify(queued));
+    const episodes = mainEpisodes(501, 7);
+    for (const row of episodes) row.episode.airdate = '2026-12-27';
+    const client = clientFor({ 1: [early, upcoming, other], 3: [collection(504, 3, 12, '2026-12-26')], 4: [] },
+      catalog, { getSubjectEpisodes: vi.fn(async (id) => id === 501 ? { total: 7, data: episodes } : { total: 0, data: [] }) });
+    const sync = (today: string) => syncAnimeCollections({ username: 'sai', client, repository, today, mode: 'incremental' });
+    await sync('2026-12-26');
+    expect(client.setSubjectCollectionType).not.toHaveBeenCalled();
+    expect(JSON.parse((await repository.getSetting('auto_watch_queue'))!)).toEqual(queued.slice(0, 2));
+
+    expect((await sync('2026-12-27')).changedSubjectIds).toEqual([501]);
+    expect(client.setSubjectCollectionType).toHaveBeenCalledExactlyOnceWith(501, 3);
+    expect(await repository.getSubject(501)).toMatchObject({ collectionType: 3, plannerMode: 'seasonal', seasonKey: '2027Q1' });
+    expect(await repository.listSubjectProgressEpisodes(501)).toHaveLength(7);
+    expect(JSON.parse((await repository.getSetting('auto_watch_queue'))!)).toEqual([queued[1]]);
+    for (const id of [502, 503]) expect(await repository.getSubject(id)).toMatchObject({ collectionType: 1 });
+
+    const next = clientFor({ 1: [upcoming, other], 3: [collection(501, 3, 18, '2026-12-27')], 4: [] }, catalog);
+    await syncAnimeCollections({ username: 'sai', client: next, repository, today: '2026-12-28', mode: 'full' });
+    expect(await repository.getSubject(501)).toMatchObject({ plannerMode: 'seasonal', seasonKey: '2027Q1' });
+    expect(next.setSubjectCollectionType).not.toHaveBeenCalled();
+  });
+
+  it('detects a season change even when wishlist summaries are unchanged', async () => {
+    const wish = collection(501, 1, 12, '2026-10-03');
+    let catalog = catalogFor('2026-07-17');
+    const getBroadcastCatalog = vi.fn(async () => catalog);
+    const setSubjectCollectionType = vi.fn();
+    const client = clientFor({ 1: [wish], 3: [], 4: [] }, catalog, { getBroadcastCatalog, setSubjectCollectionType });
+    await syncAnimeCollections({ username: 'sai', client, repository, today: '2026-07-17', mode: 'incremental' });
+    expect(setSubjectCollectionType).not.toHaveBeenCalled();
+
+    catalog = { schedules: new Map(), seasonWindow: buildSeasonWindow('2026-10-01',
+      seasonCatalog('2026Q4', [seasonEntry(501, '2026Q4', 'new', '2026-10-03')]),
+      seasonCatalog('2026Q3', [])) };
+    const result = await syncAnimeCollections({ username: 'sai', client, repository, today: '2026-10-01', mode: 'incremental' });
+
+    expect(getBroadcastCatalog).toHaveBeenCalledTimes(2);
+    expect(setSubjectCollectionType).toHaveBeenCalledExactlyOnceWith(501, 3);
+    expect(await repository.getSubject(501)).toMatchObject({ collectionType: 3, plannerMode: 'seasonal', seasonKey: '2026Q4' });
+    expect(result.changedSubjectIds).toEqual([501]);
+
+    // The next collection summary reflects the successful remote write.
+    client.getAnimeCollections = vi.fn(async (_username, type) => ({ total: type === 3 ? 1 : 0, data: type === 3 ? [{ ...wish, type: 3 }] : [] }));
+    const unchanged = await syncAnimeCollections({ username: 'sai', client, repository, today: '2026-10-01', mode: 'incremental' });
+    expect(setSubjectCollectionType).toHaveBeenCalledTimes(1);
+    expect(unchanged.changedSubjectIds).toEqual([]);
+    expect(client.getSubjectEpisodes).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains a failed automatic start in the queue and retries unchanged wishes on the next sync', async () => {
+    const setSubjectCollectionType = vi.fn()
+      .mockRejectedValueOnce(new BangumiApiError('temporary outage', 503))
+      .mockResolvedValue(undefined);
+    const client = clientFor({ 1: [collection(101, 1), collection(102, 1)], 3: [], 4: [] }, catalogFor('2026-07-17'), { setSubjectCollectionType });
+
+    await syncAnimeCollections({ username: 'sai', client, repository, today: '2026-07-17', mode: 'incremental' });
+    expect(await repository.getSubject(101)).toMatchObject({ collectionType: 1 });
+    expect(await repository.getSubject(102)).toMatchObject({ collectionType: 3 });
+    expect(await repository.listSubjectProgressEpisodes(101)).toEqual([]);
+    expect(JSON.parse((await repository.getSetting('auto_watch_queue'))!)).toEqual([{ subjectId: 101, seasonKey: '2026Q3' }]);
+
+    client.getAnimeCollections = vi.fn(async (_username, type) => ({
+      total: type === 4 ? 0 : 1,
+      data: type === 1 ? [collection(101, 1)] : type === 3 ? [collection(102, 3)] : []
+    }));
+    await syncAnimeCollections({ username: 'sai', client, repository, today: '2026-07-17', mode: 'incremental' });
+    expect(setSubjectCollectionType.mock.calls).toEqual([[101, 3], [102, 3], [101, 3]]);
+    expect(await repository.getSubject(101)).toMatchObject({ collectionType: 3, plannerMode: 'seasonal' });
+    expect(await repository.listSubjectProgressEpisodes(101)).toHaveLength(1);
+    expect(await repository.getSetting('auto_watch_queue')).toBe('[]');
+  });
+
+  it.each(['missing', 'empty', 'partial', 'cached'] as const)('keeps current-season wishes unchanged when the catalog is %s', async (state) => {
+    const catalog = catalogFor('2026-07-17');
+    if (state === 'cached') {
+      // Seed a valid cached catalog before simulating a source outage.
+      await syncAnimeCollections({ username: 'sai', client: clientFor({ 1: [], 3: [], 4: [] }, catalog), repository, today: '2026-07-17' });
+    }
+    const setSubjectCollectionType = vi.fn();
+    const client = clientFor({ 1: [collection(101, 1, 12, '2026-07-04')], 3: [], 4: [] }, catalog, {
+      setSubjectCollectionType,
+      getBroadcastCatalog: state === 'missing' ? undefined : async () => {
+        if (state === 'cached') throw new Error('metadata offline');
+        return state === 'empty' ? emptyCatalog('2026-07-17') : partialCatalog('2026-07-17');
+      }
+    });
+
+    await syncAnimeCollections({ username: 'sai', client, repository, today: '2026-07-17', mode: 'incremental' });
+
+    expect(setSubjectCollectionType).not.toHaveBeenCalled();
+    expect(await repository.getSubject(101)).toMatchObject({ collectionType: 1, plannerMode: null });
+    expect(client.getSubjectEpisodes).not.toHaveBeenCalled();
   });
 
   it('reconciles active rows missing from collection lists during a full calibration', async () => {
@@ -267,6 +396,149 @@ describe('collection sync integration', () => {
     expect((await service.getBacklog()).recent?.map((item) => item.id)).toEqual([2]);
   });
 
+  it.each(['before', 'during'])('protects a local edit made %s a stale remote read', async (when) => {
+    await repository.upsertSubject(subjectWrite(1, 3));
+    await repository.replaceSubjectEpisodes(1, [episodeRow(11, 1, '2020-01-01')]);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const getSubjectEpisodes = vi.fn(async () => {
+      if (when === 'during') await gate;
+      return { total: 1, data: [episodeCollection(11, 1, 1)] };
+    });
+    const service = createDashboardService({
+      auth: { createAuthorizationUrl: vi.fn(), handleCallback: vi.fn(), getAccessToken: vi.fn(),
+        getAuthStatus: vi.fn().mockResolvedValue({ username: 'test' }) },
+      client: clientFor({ 1: [], 3: [collection(1, 3)], 4: [] }, catalogFor('2026-07-19'), {
+        getSubjectEpisodes, markEpisodesWatched: async () => { if (when === 'before') await gate; }
+      }), repository
+    });
+    if (when === 'before') await service.markEpisodeWatched(11);
+    const sync = service.syncNow('full');
+    try {
+      if (when === 'during') {
+        await vi.waitFor(() => expect(getSubjectEpisodes).toHaveBeenCalled());
+        await service.markEpisodeWatched(11);
+        await vi.waitFor(async () => expect(await repository.countPendingOperations()).toBe(0));
+        release();
+      }
+      await sync;
+      expect((await repository.getEpisode(11))?.collectionType).toBe(2);
+      expect(await repository.listCollectionSnapshots()).toHaveLength(0);
+    } finally {
+      release();
+      await vi.waitFor(async () => expect(await repository.countPendingOperations()).toBe(0));
+    }
+  });
+
+  it('resumes just the collection step after the episode was acknowledged', async () => {
+    vi.useFakeTimers();
+    try {
+      await repository.upsertSubject({ ...subjectWrite(1, 3), eps: 1 });
+      await repository.replaceSubjectEpisodes(1, [{ ...episodeRow(11, 1, '2020-01-01'), sort: 1, ep: 1 }]);
+      const client = clientFor({ 1: [], 3: [], 4: [] }, catalogFor('2026-07-19'), {
+        setSubjectCollectionType: vi.fn().mockRejectedValueOnce(new BangumiApiError('timeout', 504)).mockResolvedValue(undefined)
+      });
+      const service = createDashboardService({
+        auth: { createAuthorizationUrl: vi.fn(), handleCallback: vi.fn(), getAccessToken: vi.fn(), getAuthStatus: vi.fn() },
+        client, repository
+      });
+      await service.markEpisodeWatched(11);
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(await repository.countPendingOperations()).toBe(0);
+      expect(client.setSubjectCollectionType).toHaveBeenCalledTimes(2);
+      expect(client.markEpisodesWatched).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('preserves an offline edit past its deadline until the user resolves it', async () => {
+    await repository.upsertSubject(subjectWrite(1, 3));
+    await repository.replaceSubjectEpisodes(1, [{ ...episodeRow(11, 1, '2020-01-01'), collectionType: 2 }]);
+    const id = await repository.enqueueOperation({
+      kind: 'episodes_watched', resourceKey: 'subject:1',
+      payload: JSON.stringify({ subjectId: 1, episodeIds: [11] }),
+      rollback: JSON.stringify({ episodes: [{ id: 11, collectionType: 0 }] }),
+      retryUntil: '2026-01-01T00:00:00.000Z'
+    });
+    await repository.markOperationAttempt(id, '2025-12-31T23:59:00.000Z');
+    await repository.rescheduleOperation(id, 'Bangumi API request timed out (ETIMEDOUT)', '2025-12-31T23:59:15.000Z');
+    const client = clientFor({ 1: [], 3: [], 4: [] }, catalogFor('2026-07-19'));
+    const service = createDashboardService({
+      auth: { createAuthorizationUrl: vi.fn(), handleCallback: vi.fn(), getAccessToken: vi.fn(), getAuthStatus: vi.fn() },
+      client, repository
+    });
+    service.resumePendingOperations();
+    await vi.waitFor(async () => expect((await service.getSyncDiagnostics()).failedOperations).toHaveLength(1));
+    expect((await repository.getEpisode(11))?.collectionType).toBe(2);
+    expect(repository.pendingSubjectIds()).toEqual([1]);
+    expect(client.markEpisodesWatched).not.toHaveBeenCalled();
+    await service.retryOperation(id);
+    await vi.waitFor(async () => expect(await repository.countPendingOperations()).toBe(0));
+    expect(client.markEpisodesWatched).toHaveBeenCalledOnce();
+    expect(repository.pendingSubjectIds()).toEqual([]);
+  });
+
+  it('does not submit an offline edit under a different account after restart', async () => {
+    await repository.setSetting('username', 'current');
+    const id = await repository.enqueueOperation({
+      kind: 'episodes_watched', resourceKey: 'subject:1', rollback: '{}',
+      payload: JSON.stringify({ subjectId: 1, episodeIds: [11], owner: 'prior' }),
+      retryUntil: new Date(Date.now() + 86_400_000).toISOString()
+    });
+    const client = clientFor({ 1: [], 3: [], 4: [] }, catalogFor('2026-07-19'));
+    const service = createDashboardService({
+      auth: { createAuthorizationUrl: vi.fn(), handleCallback: vi.fn(), getAccessToken: vi.fn(), getAuthStatus: vi.fn() },
+      client, repository
+    });
+    service.resumePendingOperations();
+    await vi.waitFor(async () => expect(await repository.countPendingOperations()).toBe(0));
+    expect(client.markEpisodesWatched).not.toHaveBeenCalled();
+    expect((await repository.getOperation(id))?.state).toBe('failed');
+  });
+
+  it('undoes a completed release in one batch without resetting previously watched episodes', async () => {
+    await repository.upsertSubject({ ...subjectWrite(1, 3), eps: 3, plannerMode: 'seasonal' });
+    await repository.replaceSubjectEpisodes(1, [1, 2, 3].map(ep => ({
+      ...episodeRow(ep, 1, '2026-07-19'), collectionType: ep === 2 ? 2 : 0
+    })));
+    const client = clientFor({ 1: [], 3: [], 4: [] }, catalogFor('2026-07-19'));
+    const service = createDashboardService({
+      auth: { createAuthorizationUrl: vi.fn(), handleCallback: vi.fn(), getAccessToken: vi.fn(), getAuthStatus: vi.fn() },
+      client, repository
+    });
+    const changed = await service.markSubjectEpisodesWatchedThrough(1, 3);
+    expect(changed).toEqual([1, 3]);
+    expect(await repository.getSubject(1)).toMatchObject({ collectionType: 2, epStatus: 3 });
+    await service.markSubjectEpisodesUnwatched(1, changed);
+    await vi.waitFor(async () => expect(await repository.countPendingOperations()).toBe(0));
+    expect(client.markEpisodesUnwatched).toHaveBeenCalledExactlyOnceWith(1, [1, 3]);
+    expect(client.setSubjectCollectionType).toHaveBeenLastCalledWith(1, 3);
+    expect(await repository.getSubject(1)).toMatchObject({ collectionType: 3, plannerMode: 'seasonal', epStatus: 1, completedAt: null });
+    expect((await repository.listEpisodes(1)).map(row => row.collectionType)).toEqual([0, 2, 0]);
+  });
+
+  it('keeps a newer undo visible when the older write completes', async () => {
+    await repository.upsertSubject(subjectWrite(1, 3));
+    await repository.replaceSubjectEpisodes(1, [episodeRow(11, 1, '2020-01-01')]);
+    let finish!: () => void;
+    let undo!: () => void;
+    const markEpisodesUnwatched = vi.fn(() => new Promise<void>(resolve => { undo = resolve; }));
+    const service = createDashboardService({
+      auth: { createAuthorizationUrl: vi.fn(), handleCallback: vi.fn(), getAccessToken: vi.fn(), getAuthStatus: vi.fn() },
+      client: clientFor({ 1: [], 3: [], 4: [] }, catalogFor('2026-07-19'), {
+        markEpisodesWatched: () => new Promise<void>(resolve => { finish = resolve; }), markEpisodesUnwatched
+      }), repository
+    });
+    await service.markEpisodeWatched(11);
+    await service.markEpisodeUnwatched(11);
+    finish();
+    await vi.waitFor(() => expect(markEpisodesUnwatched).toHaveBeenCalled());
+    try { expect((await repository.getEpisode(11))?.collectionType).toBe(0); }
+    finally {
+      undo();
+      await vi.waitFor(async () => expect(await repository.countPendingOperations()).toBe(0));
+    }
+  });
+
   it('updates SQLite before a queued Bangumi episode write finishes', async () => {
     await repository.upsertSubject({ ...subjectWrite(1, 3), plannerMode: 'backlog' });
     await repository.replaceSubjectEpisodes(1, [episodeRow(11, 1, '2020-01-01')]);
@@ -354,7 +626,7 @@ function clientFor(
   return {
     getMe: vi.fn(),
     getCalendar: vi.fn(async () => []),
-    getAnimeCollections: vi.fn(async (_username, type) => ({ total: collections[type].length, data: collections[type] })),
+    getAnimeCollections: vi.fn(async (_username: string, type: 1 | 3 | 4) => ({ total: collections[type].length, data: collections[type] })),
     getSubjectEpisodes: vi.fn(async (subjectId) => ({ total: 1, data: [episodeCollection(subjectId * 10, subjectId, 1)] })),
     getBroadcastCatalog: vi.fn(async () => catalog),
     markEpisodesWatched: vi.fn(),

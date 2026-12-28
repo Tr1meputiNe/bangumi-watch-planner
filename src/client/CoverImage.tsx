@@ -74,11 +74,13 @@ function coverSources(src: string | null | undefined): string[] {
   if (!src) return [];
   try {
     const url = new URL(src);
-    if (url.protocol === 'https:' && url.hostname === 'lain.bgm.tv' && !url.port && !url.username && !url.password
+    if (['http:', 'https:'].includes(url.protocol) && url.hostname === 'lain.bgm.tv' && !url.port && !url.username && !url.password
       && /^\/(?:r\/\d+\/)?pic\/cover\//.test(url.pathname)) {
+      // Calendar entries still use the old HTTP host. Keep both attempts on HTTPS.
+      url.protocol = 'https:';
       const original = new URL(url);
       original.pathname = original.pathname.replace(/^\/r\/\d+\//, '/');
-      return [`/api/images/cover?url=${encodeURIComponent(src)}`, original.href];
+      return [`/api/images/cover?url=${encodeURIComponent(url.href)}`, original.href];
     }
   } catch { /* Missing or legacy image addresses use the normal fallback. */ }
   return [src];

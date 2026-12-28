@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createQbRssClient, createRssDownloads } from '../../src/server/rss-downloads.js';
 import { buildApp } from '../../src/server/app.js';
+import type { AnimeSearchResult, DashboardService, OAuthManager, SubjectRow, SyncStatus } from '../../src/server/types.js';
 
 describe('HTTP API', () => {
   it('validates a personal token and starts background sync without returning credentials', async () => {
     const setPersonalAccessToken = vi.fn(async () => undefined);
     const startSync = vi.fn();
-    const app = buildApp({ auth: { setPersonalAccessToken } as never, dashboard: { startSync } as never, staticRoot: null, apiToken: 'local-token' });
+    const app = testApp({ startSync }, { auth: { setPersonalAccessToken }, apiToken: 'local-token' });
     const denied = await app.inject({ method: 'POST', url: '/api/settings/token', payload: { accessToken: 'personal-secret' } });
     expect(denied.statusCode).toBe(403);
     expect(setPersonalAccessToken).not.toHaveBeenCalled();
@@ -19,7 +21,7 @@ describe('HTTP API', () => {
 
   it('rejects malformed personal token payloads before calling authentication', async () => {
     const setPersonalAccessToken = vi.fn();
-    const app = buildApp({ auth: { setPersonalAccessToken } as never, dashboard: {} as never, staticRoot: null });
+    const app = testApp({}, { auth: { setPersonalAccessToken }, apiToken: null });
     for (const payload of [{}, { accessToken: '' }, { accessToken: 123 }, { accessToken: 'a'.repeat(2049) }]) {
       const response = await app.inject({ method: 'POST', url: '/api/settings/token', payload });
       expect(response.statusCode).toBe(400);
@@ -29,35 +31,19 @@ describe('HTTP API', () => {
   });
 
   it('returns auth status and dashboard data', async () => {
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn(async () => ({
-          authenticated: true,
-          username: 'sai',
-          nickname: 'Sai',
-          lastSyncAt: '2026-07-08T20:00:00+08:00'
-        }))
-      },
-      dashboard: {
-        getDashboard: vi.fn(async () => ({
-          pendingEpisodes: [],
-          subjects: [],
-          lastSyncAt: '2026-07-08T20:00:00+08:00',
-          lastError: null
-        })),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'test-token'
-    });
+    const getAuthStatus = vi.fn(async () => ({
+      authenticated: true,
+      username: 'sai',
+      nickname: 'Sai',
+      lastSyncAt: '2026-07-08T20:00:00+08:00'
+    }));
+    const getDashboard = vi.fn(async () => ({
+      pendingEpisodes: [],
+      subjects: [],
+      lastSyncAt: '2026-07-08T20:00:00+08:00',
+      lastError: null
+    }));
+    const app = testApp({ getDashboard }, { auth: { getAuthStatus } });
 
     const authResponse = await app.inject({ method: 'GET', url: '/api/auth/status' });
     const dashboardResponse = await app.inject({ method: 'GET', url: '/api/dashboard' });
@@ -128,7 +114,7 @@ describe('HTTP API', () => {
   });
 
   it('returns Bangumi calendar data', async () => {
-    const getCalendar = vi.fn(async () => [
+    const calendar = [
       {
         weekday: { en: 'Thu', cn: '星期四', ja: '木耀日', id: 4 },
         items: [
@@ -138,6 +124,7 @@ describe('HTTP API', () => {
             nameCn: '测试放送',
             url: 'https://bgm.tv/subject/456',
             airDate: '2026-07-09',
+            airTime: '21:00',
             airWeekday: 4,
             image: null,
             ratingScore: 7.2,
@@ -146,50 +133,14 @@ describe('HTTP API', () => {
           }
         ]
       }
-    ]);
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        getCalendar,
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'test-token'
-    });
+    ];
+    const getCalendar = vi.fn(async () => structuredClone(calendar));
+    const app = testApp({ getCalendar });
 
     const response = await app.inject({ method: 'GET', url: '/api/calendar' });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual([
-      {
-        weekday: { en: 'Thu', cn: '星期四', ja: '木耀日', id: 4 },
-        items: [
-          {
-            id: 456,
-            name: 'Calendar Anime',
-            nameCn: '测试放送',
-            url: 'https://bgm.tv/subject/456',
-            airDate: '2026-07-09',
-            airWeekday: 4,
-            image: null,
-            ratingScore: 7.2,
-            rank: 1234,
-            collectionDoing: 321
-          }
-        ]
-      }
-    ]);
+    expect(response.json()).toEqual(calendar);
     expect(getCalendar).toHaveBeenCalled();
 
     await app.close();
@@ -234,25 +185,7 @@ describe('HTTP API', () => {
 
   it('marks one episode watched through the dashboard service', async () => {
     const markEpisodeWatched = vi.fn(async () => undefined);
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched,
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'test-token'
-    });
+    const app = testApp({ markEpisodeWatched });
 
     const response = await app.inject({
       method: 'POST',
@@ -268,26 +201,7 @@ describe('HTTP API', () => {
 
   it('marks one episode unwatched through the dashboard service', async () => {
     const markEpisodeUnwatched = vi.fn(async () => undefined);
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        markEpisodeUnwatched,
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'test-token'
-    });
+    const app = testApp({ markEpisodeUnwatched });
 
     const response = await app.inject({
       method: 'POST',
@@ -318,27 +232,8 @@ describe('HTTP API', () => {
   });
 
   it('marks all episodes through a selected episode', async () => {
-    const markSubjectEpisodesWatchedThrough = vi.fn(async () => undefined);
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        markSubjectEpisodesWatchedThrough,
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'test-token'
-    });
+    const markSubjectEpisodesWatchedThrough = vi.fn(async () => [40, 42]);
+    const app = testApp({ markSubjectEpisodesWatchedThrough });
 
     const response = await app.inject({
       method: 'POST',
@@ -350,39 +245,38 @@ describe('HTTP API', () => {
     expect(response.statusCode).toBe(204);
     expect(markSubjectEpisodesWatchedThrough).toHaveBeenCalledWith(7, 42);
 
+    const details = await app.inject({
+      method: 'POST',
+      url: '/api/subjects/7/watched-through',
+      headers: { 'x-bwp-token': 'test-token' },
+      payload: { episodeId: 42, includeChanges: true }
+    });
+    expect(details.statusCode).toBe(200);
+    expect(details.json()).toEqual({ episodeIds: [40, 42] });
+
+    await app.close();
+  });
+
+  it('accepts only non-empty positive integer lists for batch undo', async () => {
+    const markSubjectEpisodesUnwatched = vi.fn();
+    const app = testApp({ markSubjectEpisodesUnwatched });
+    const undo = (episodeIds: unknown) => app.inject({
+      method: 'POST', url: '/api/subjects/7/unwatched',
+      headers: { 'x-bwp-token': 'test-token' }, payload: { episodeIds }
+    });
+    for (const invalid of [[], [42, 0], [-1], [1.2], ['42'], null, 42]) {
+      expect((await undo(invalid)).statusCode).toBe(400);
+    }
+    expect(markSubjectEpisodesUnwatched).not.toHaveBeenCalled();
+    expect((await undo([40, 42])).statusCode).toBe(204);
+    expect(markSubjectEpisodesUnwatched).toHaveBeenCalledExactlyOnceWith(7, [40, 42]);
+
     await app.close();
   });
 
   it('adds an anime subject to the watching collection', async () => {
-    const addSubjectToWatching = vi.fn(async () => ({
-      state: 'running',
-      startedAt: '2026-07-30T12:00:00.000Z',
-      completedAt: null,
-      error: null,
-      processedSubjects: 0,
-      totalSubjects: 0,
-      result: null
-    }));
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        addSubjectToWatching,
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'test-token'
-    });
+    const addSubjectToWatching = vi.fn(async () => runningSyncStatus());
+    const app = testApp({ addSubjectToWatching });
 
     const response = await app.inject({
       method: 'POST',
@@ -398,15 +292,7 @@ describe('HTTP API', () => {
   });
 
   it('adds an anime subject to the wishlist collection', async () => {
-    const addSubjectToWishlist = vi.fn(async () => ({
-      state: 'running',
-      startedAt: '2026-07-30T12:00:00.000Z',
-      completedAt: null,
-      error: null,
-      processedSubjects: 0,
-      totalSubjects: 0,
-      result: null
-    }));
+    const addSubjectToWishlist = vi.fn(async () => runningSyncStatus());
     const app = testApp({ addSubjectToWishlist });
 
     const response = await app.inject({
@@ -423,7 +309,7 @@ describe('HTTP API', () => {
   });
 
   it('searches anime subjects by keyword', async () => {
-    const searchAnimeSubjects = vi.fn(async () => [
+    const results: AnimeSearchResult[] = [
       {
         id: 456,
         name: 'Test Anime',
@@ -431,46 +317,21 @@ describe('HTTP API', () => {
         airDate: '2026-07-01',
         eps: 12,
         image: null,
-        url: 'https://bgm.tv/subject/456'
+        url: 'https://bgm.tv/subject/456',
+        collectionType: null,
+        watchAction: 'add',
+        watchActionLabel: '加入补番',
+        wishlistAction: 'add',
+        wishlistActionLabel: '加入想看'
       }
-    ]);
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        searchAnimeSubjects,
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'test-token'
-    });
+    ];
+    const searchAnimeSubjects = vi.fn(async () => structuredClone(results));
+    const app = testApp({ searchAnimeSubjects });
 
     const response = await app.inject({ method: 'GET', url: '/api/search/anime?q=%E6%B5%8B%E8%AF%95' });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({
-      results: [
-        {
-          id: 456,
-          name: 'Test Anime',
-          nameCn: '测试动画',
-          airDate: '2026-07-01',
-          eps: 12,
-          image: null,
-          url: 'https://bgm.tv/subject/456'
-        }
-      ]
-    });
+    expect(response.json()).toEqual({ results });
     expect(searchAnimeSubjects).toHaveBeenCalledWith('测试');
 
     await app.close();
@@ -478,23 +339,7 @@ describe('HTTP API', () => {
 
   it('saves Bangumi OAuth config through a protected local API', async () => {
     const saveOAuthConfig = vi.fn(async () => undefined);
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      settings: { saveOAuthConfig },
-      staticRoot: null,
-      apiToken: 'secret-token'
-    });
+    const app = testApp({}, { settings: { saveOAuthConfig }, apiToken: 'secret-token' });
 
     const response = await app.inject({
       method: 'POST',
@@ -513,33 +358,9 @@ describe('HTTP API', () => {
     const handleCallback = vi.fn(async () => undefined);
     const afterOAuthUserLoaded = vi.fn(async () => undefined);
     const syncNow = vi.fn();
-    const startSync = vi.fn(() => ({
-      state: 'running' as const,
-      startedAt: '2026-07-30T12:00:00.000Z',
-      completedAt: null,
-      error: null,
-      processedSubjects: 0,
-      totalSubjects: 0,
-      result: null
-    }));
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback,
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow,
-        startSync,
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
+    const startSync = vi.fn(runningSyncStatus);
+    const app = testApp({ syncNow, startSync }, {
+      auth: { handleCallback },
       apiToken: 'secret-token',
       afterOAuthUserLoaded
     });
@@ -557,21 +378,7 @@ describe('HTTP API', () => {
 
   it('explains a rejected OAuth scope without treating it as a missing code', async () => {
     const handleCallback = vi.fn();
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback,
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      staticRoot: null
-    });
+    const app = testApp({}, { auth: { handleCallback }, apiToken: null });
 
     const response = await app.inject({
       method: 'GET',
@@ -587,21 +394,7 @@ describe('HTTP API', () => {
   });
 
   it('returns to the app when an OAuth callback is opened without parameters', async () => {
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      staticRoot: null
-    });
+    const app = testApp({}, { apiToken: null });
 
     const response = await app.inject({ method: 'GET', url: '/auth/callback' });
 
@@ -613,31 +406,22 @@ describe('HTTP API', () => {
 
   it('returns an already authenticated user home after a stale OAuth callback', async () => {
     const startSync = vi.fn();
-    const app = buildApp({
+    const app = testApp({ startSync }, {
+      apiToken: null,
       auth: {
-        createAuthorizationUrl: vi.fn(),
         handleCallback: vi.fn(async () => {
           throw Object.assign(new Error('Bangumi 登录链接已失效，请重新登录'), {
             statusCode: 400,
             expose: true
           });
         }),
-        getAccessToken: vi.fn(),
         getAuthStatus: vi.fn(async () => ({
           authenticated: true,
           username: 'sai',
           nickname: 'Sai',
           lastSyncAt: null
         }))
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        startSync,
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      staticRoot: null
+      }
     });
 
     const response = await app.inject({ method: 'GET', url: '/auth/callback?code=old-code&state=old-state' });
@@ -650,25 +434,7 @@ describe('HTTP API', () => {
   });
 
   it('rejects state-changing API requests without the local API token', async () => {
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'secret-token'
-    });
+    const app = testApp({}, { apiToken: 'secret-token' });
 
     const response = await app.inject({ method: 'POST', url: '/api/sync' });
 
@@ -678,38 +444,10 @@ describe('HTTP API', () => {
   });
 
   it('starts manual sync without waiting and exposes its status', async () => {
-    const runningStatus = {
-      state: 'running' as const,
-      startedAt: '2026-07-30T12:00:00.000Z',
-      completedAt: null,
-      error: null,
-      processedSubjects: 0,
-      totalSubjects: 3,
-      result: null
-    };
+    const runningStatus = { ...runningSyncStatus(), totalSubjects: 3 };
     const startSync = vi.fn(() => runningStatus);
     const getSyncStatus = vi.fn(() => runningStatus);
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        startSync,
-        getSyncStatus,
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'secret-token'
-    });
+    const app = testApp({ startSync, getSyncStatus }, { apiToken: 'secret-token' });
 
     const response = await app.inject({
       method: 'POST',
@@ -779,34 +517,13 @@ describe('HTTP API', () => {
   });
 
   it('exposes a failed background sync through the status endpoint', async () => {
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        getSyncStatus: vi.fn(() => ({
-          state: 'error',
-          startedAt: '2026-07-30T12:00:00.000Z',
-          completedAt: '2026-07-30T12:00:05.000Z',
-          error: 'Bangumi 同步暂时失败，请稍后再试',
-          processedSubjects: 0,
-          totalSubjects: 0,
-          result: null
-        })),
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'secret-token'
-    });
+    const getSyncStatus = vi.fn((): SyncStatus => ({
+      ...runningSyncStatus(),
+      state: 'error',
+      completedAt: '2026-07-30T12:00:05.000Z',
+      error: 'Bangumi 同步暂时失败，请稍后再试'
+    }));
+    const app = testApp({ getSyncStatus }, { apiToken: 'secret-token' });
 
     const response = await app.inject({
       method: 'GET',
@@ -823,25 +540,7 @@ describe('HTTP API', () => {
   });
 
   it('returns 400 for invalid episode ids', async () => {
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'secret-token'
-    });
+    const app = testApp({}, { apiToken: 'secret-token' });
 
     const response = await app.inject({
       method: 'POST',
@@ -855,25 +554,7 @@ describe('HTTP API', () => {
   });
 
   it('returns JSON 404 for unknown API paths', async () => {
-    const app = buildApp({
-      auth: {
-        createAuthorizationUrl: vi.fn(),
-        handleCallback: vi.fn(),
-        getAccessToken: vi.fn(),
-        getAuthStatus: vi.fn()
-      },
-      dashboard: {
-        getDashboard: vi.fn(),
-        syncNow: vi.fn(),
-        markEpisodeWatched: vi.fn(),
-        dismissEpisode: vi.fn()
-      },
-      settings: {
-        saveOAuthConfig: vi.fn()
-      },
-      staticRoot: null,
-      apiToken: 'secret-token'
-    });
+    const app = testApp({}, { apiToken: 'secret-token' });
 
     const response = await app.inject({ method: 'GET', url: '/api/typo' });
 
@@ -920,16 +601,50 @@ describe('HTTP API', () => {
     await app.close();
   });
 
+  it('only accepts the four neighboring seasons for catalog browsing', async () => {
+    const getUpcomingSeason = vi.fn(async () => ({ seasonKey: '2027Q1', available: true, items: [] }));
+    const app = testApp({ getUpcomingSeason });
+    for (const offset of [-1, 0, 1, 2]) {
+      expect((await app.inject('/api/upcoming-season?offset=' + offset)).statusCode).toBe(200);
+      expect(getUpcomingSeason).toHaveBeenLastCalledWith(offset);
+    }
+    for (const offset of ['-2', '3', '1a', '0.1', '']) {
+      expect((await app.inject('/api/upcoming-season?offset=' + offset)).statusCode).toBe(400);
+    }
+    await app.close();
+  });
+
+  it('looks up one anime and only accepts explicit, authenticated, season-specific match changes', async () => {
+    const anime = { id: 123, name: 'Name', nameCn: '片名', url: 'https://bgm.tv/subject/123', image: null, eps: 12, airDate: '' };
+    const getAnimeSubject = vi.fn(async () => anime);
+    const saveSeasonMatch = vi.fn(async () => undefined);
+    const app = testApp({ getAnimeSubject, saveSeasonMatch });
+    const url = '/api/upcoming-season/match';
+    const headers = { 'x-bwp-token': 'test-token' };
+    const payload = { seasonKey: '2026Q4', matchKey: 'b'.repeat(64), subjectId: 123, previousSubjectId: null };
+    expect((await app.inject(url + '?subjectId=123')).json()).toEqual(anime);
+    for (const id of ['', '0', '1.1', 'a', '-1', '1&subjectId=2']) {
+      expect((await app.inject(url + '?subjectId=' + id)).statusCode).toBe(400);
+    }
+    expect(getAnimeSubject).toHaveBeenCalledExactlyOnceWith(123);
+    expect((await app.inject({ method: 'PUT', url, payload })).statusCode).toBe(403);
+    for (const bad of [{ subjectId: '123' }, { previousSubjectId: 0 }, { previousSubjectId: undefined },
+      { subjectId: undefined }, { seasonKey: '2026Q5' }, { matchKey: '' }, { subjectId: null }, { unexpected: 1 }]) {
+      expect((await app.inject({ method: 'PUT', url, headers, payload: { ...payload, ...bad } })).statusCode).toBe(400);
+    }
+    expect(saveSeasonMatch).not.toHaveBeenCalled();
+    for (const change of [payload, { ...payload, subjectId: null, previousSubjectId: 123 }]) {
+      expect((await app.inject({ method: 'PUT', url, headers, payload: change })).statusCode).toBe(204);
+      expect(saveSeasonMatch).toHaveBeenLastCalledWith(change);
+    }
+    await app.close();
+  });
+
   it('serves the upcoming Yuc season and queues a confirmed subject with the write token', async () => {
     const getUpcomingSeason = vi.fn(async () => ({ seasonKey: '2026Q4', available: true, items: [] }));
     const addUpcomingToWishlist = vi.fn(async () => ({
-      state: 'running' as const,
-      startedAt: '2026-08-31T12:00:00.000Z',
-      completedAt: null,
-      error: null,
-      processedSubjects: 0,
-      totalSubjects: 0,
-      result: null
+      ...runningSyncStatus(),
+      startedAt: '2026-08-31T12:00:00.000Z'
     }));
     const app = testApp({ getUpcomingSeason, addUpcomingToWishlist });
 
@@ -957,15 +672,7 @@ describe('HTTP API', () => {
   });
 
   it('routes every subject and backlog action with parsed positive ids and expected response codes', async () => {
-    const startSubject = vi.fn(async () => ({
-      state: 'running',
-      startedAt: '2026-07-30T12:00:00.000Z',
-      completedAt: null,
-      error: null,
-      processedSubjects: 0,
-      totalSubjects: 0,
-      result: null
-    }));
+    const startSubject = vi.fn(async () => runningSyncStatus());
     const pauseBacklogSubject = vi.fn(async () => undefined);
     const resumeBacklogSubject = vi.fn(async () => undefined);
     const holdSubject = vi.fn(async () => undefined);
@@ -1064,13 +771,30 @@ describe('HTTP API', () => {
   });
 });
 
-function testApp(dashboardOverrides: Record<string, unknown> = {}) {
+function runningSyncStatus(): SyncStatus {
+  return {
+    state: 'running',
+    startedAt: '2026-07-30T12:00:00.000Z',
+    completedAt: null,
+    error: null,
+    processedSubjects: 0,
+    totalSubjects: 0,
+    result: null
+  };
+}
+
+type TestOptions = Omit<Parameters<typeof buildApp>[0], 'dashboard' | 'auth' | 'staticRoot'> & {
+  auth?: Partial<OAuthManager>;
+};
+
+function testApp(dashboardOverrides: Partial<DashboardService> = {}, { auth, ...options }: TestOptions = {}) {
   return buildApp({
     auth: {
       createAuthorizationUrl: vi.fn(),
       handleCallback: vi.fn(),
       getAccessToken: vi.fn(),
-      getAuthStatus: vi.fn()
+      getAuthStatus: vi.fn(),
+      ...auth
     },
     dashboard: {
       getDashboard: vi.fn(),
@@ -1080,12 +804,21 @@ function testApp(dashboardOverrides: Record<string, unknown> = {}) {
       getWishlist: vi.fn(),
       getCalendar: vi.fn(),
       getUpcomingSeason: vi.fn(),
+      getAnimeSubject: vi.fn(),
+      saveSeasonMatch: vi.fn(),
       saveBroadcastOverride: vi.fn(),
       deleteBroadcastOverride: vi.fn(),
       syncNow: vi.fn(),
+      startSync: vi.fn(),
+      getSyncStatus: vi.fn(),
+      getSyncDiagnostics: vi.fn(),
+      retryOperation: vi.fn(),
+      dismissFailedOperation: vi.fn(),
+      subscribe: vi.fn(),
       markEpisodeWatched: vi.fn(),
       markEpisodeUnwatched: vi.fn(),
       markSubjectEpisodesWatchedThrough: vi.fn(),
+      markSubjectEpisodesUnwatched: vi.fn(),
       addSubjectToWatching: vi.fn(),
       addSubjectToWishlist: vi.fn(),
       addUpcomingToWishlist: vi.fn(),
@@ -1106,6 +839,158 @@ function testApp(dashboardOverrides: Record<string, unknown> = {}) {
     },
     settings: { saveOAuthConfig: vi.fn() },
     staticRoot: null,
-    apiToken: 'test-token'
+    apiToken: 'test-token',
+    ...options
   });
 }
+
+describe('Mikan RSS downloads', () => {
+  const feedUrl = 'https://mikanime.tv/RSS/Bangumi?bangumiId=4106';
+  const prior = '2026-12-05T10:00:00Z';
+  const later = '2026-12-06T12:00:00Z';
+  const release = (id: string, title: string, date = later, torrentURL = 'https://mikanime.tv/Download/20261206/' + id + '.torrent') =>
+    ({ id, title, date, torrentURL });
+  const preference = { url: 'https://mikanani.me/Home/Bangumi/4106', enabled: true, include: '1080p 简体', exclude: '合集' };
+
+  function setup() {
+    let stored: string | null = null;
+    const feeds = [{ url: feedUrl, articles: [release('old', '[A] 第01话 1080p 简体', prior)] }];
+    const addTorrent = vi.fn<(url: string) => Promise<void>>(async () => undefined);
+    const qb = {
+      items: vi.fn(async () => feeds),
+      assertReady: vi.fn<(url: string) => Promise<void>>(async () => undefined),
+      addFeed: vi.fn<(url: string, id: number) => Promise<void>>(async () => undefined),
+      addTorrent
+    };
+    const subject: SubjectRow = {
+      id: 42, name: 'Anime', nameCn: '番剧', eps: 3, epStatus: 0, image: null, url: 'https://bgm.tv/subject/42',
+      collectionType: 3, plannerMode: 'seasonal', seasonKey: null, seasonKind: null,
+      airYear: null, totalEpisodesKnown: true, completedAt: null
+    };
+    const repo = {
+      getSetting: async () => stored,
+      setSetting: async (_key: string, value: string) => { stored = value; },
+      getSubject: async () => subject,
+      listSubjectProgressEpisodes: async () => [1, 2, 3].map((ep) => ({
+        id: ep, subjectId: subject.id, subjectName: subject.name, subjectNameCn: subject.nameCn,
+        subjectUrl: subject.url, episodeType: 0, sort: 56 + ep, ep, name: '', nameCn: '',
+        airdate: '', airTime: '', collectionType: 0, dismissedAt: null, snoozedUntil: null
+      }))
+    };
+    const rss = createRssDownloads(repo, qb, () => Date.parse('2026-12-06T01:00:00Z'));
+    return { feeds, qb, rss, repo };
+  }
+
+  it('keeps only the first qualified release per episode and retains history on edit', async () => {
+    const { feeds, qb, rss, repo } = setup();
+    const bound = await rss.save(42, preference);
+    expect(bound.binding?.url).toBe(feedUrl);
+    expect(qb.addFeed).not.toHaveBeenCalled();
+    feeds[0].articles.push(
+      release('old-new-encode', '[A] 第01话 1080p 简体'),
+      release('low', '[A] [02] 720p 简体'),
+      release('earlier', '[B] [02] 1080p 简体', '2026-12-06T02:00:00Z'),
+      release('later', '[A] [58] 1080p 简体'),
+      release('batch', '[A] [01-03] 1080p 简体 合集'),
+      release('bad-source', '[A] [03] 1080p 简体', later, 'http://127.0.0.1/secret'),
+      release('extra', '[A] [99] 1080p 简体')
+    );
+    await Promise.all([rss.poll(), rss.poll()]);
+    expect(qb.addTorrent).toHaveBeenCalledExactlyOnceWith(release('earlier', '').torrentURL);
+    await rss.save(42, { ...preference, include: '1080p' });
+    const restarted = createRssDownloads(repo, qb);
+    await restarted.poll();
+    expect(qb.addTorrent).toHaveBeenCalledTimes(1);
+    await expect(rss.download(42, 'later')).rejects.toMatchObject({ statusCode: 409 });
+    await rss.download(42, 'earlier');
+    expect(qb.addTorrent).toHaveBeenCalledTimes(1);
+    await expect(rss.download(42, 'bad-source')).rejects.toMatchObject({ statusCode: 404 });
+    await expect(rss.save(42, { ...preference, url: 'https://mikanime.tv.evil.test/RSS/Bangumi?bangumiId=4106' })).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('reserves the first release across a failed submission and a restart', async () => {
+    const { feeds, qb, rss, repo } = setup();
+    await rss.save(42, preference);
+    feeds[0].articles.push(
+      release('wanted', '[A] [02] 1080p 简体', '2026-12-06T02:00:00Z'),
+      release('alternate', '[B] [02] 1080p 简体')
+    );
+    qb.addTorrent.mockRejectedValueOnce(new Error('timeout'));
+    await expect(rss.poll()).rejects.toMatchObject({ statusCode: 502 });
+    await createRssDownloads(repo, qb).poll();
+    expect(qb.addTorrent.mock.calls).toEqual([[release('wanted', '').torrentURL], [release('wanted', '').torrentURL]]);
+  });
+
+  it('enforces an explicit client allowlist as well as the API write token', async () => {
+    const { rss } = setup();
+    const path = '/api/subjects/42/rss';
+    const allowed = testApp({}, { apiToken: 'local', rss: { downloads: rss, allowedClients: ['127.0.0.1'] } });
+    expect((await allowed.inject({ method: 'PUT', url: path, payload: preference })).statusCode).toBe(403);
+    expect((await allowed.inject({ method: 'PUT', url: path, payload: preference, headers: { 'x-bwp-token': 'local' }, remoteAddress: '100.64.0.2' })).statusCode).toBe(403);
+    const saved = await allowed.inject({ method: 'PUT', url: path, payload: preference, headers: { 'x-bwp-token': 'local' } });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().binding?.url).toBe(feedUrl);
+    expect(saved.body).not.toContain('.torrent');
+    await allowed.close();
+  });
+
+  it('requires authorization, the saved URL and one numeric episode ID for a single download', async () => {
+    const { rss, qb, feeds } = setup();
+    feeds[0].articles.push(release('two', '[A] 第02话 1080p 简体'));
+    await rss.save(42, { ...preference, enabled: false });
+    const app = testApp({}, { apiToken: 'local', rss: { downloads: rss, allowedClients: ['127.0.0.1'] } });
+    const request = { method: 'POST' as const, url: '/api/subjects/42/rss/download-episode', payload: { url: feedUrl, episodeId: 2 } };
+    const headers = { 'x-bwp-token': 'local' };
+    expect((await app.inject(request)).statusCode).toBe(403);
+    expect((await app.inject({ ...request, headers, remoteAddress: '100.64.0.2' })).statusCode).toBe(403);
+    expect((await app.inject({ ...request, headers: { ...headers, origin: 'https://example.com' } })).statusCode).toBe(403);
+    for (const episodeId of [undefined, '2', -1, 0, 2.5, null, Number.MAX_SAFE_INTEGER + 1]) {
+      expect((await app.inject({ ...request, headers, payload: { url: feedUrl, episodeId } })).statusCode).toBe(400);
+    }
+    expect((await app.inject({ ...request, headers, payload: { episodeId: 1 } })).statusCode).toBe(400);
+    expect((await app.inject({ ...request, headers, payload: { url: feedUrl + '1', episodeId: 2 } })).statusCode).toBe(409);
+    expect(qb.addTorrent).not.toHaveBeenCalled();
+    const response = await app.inject({ ...request, headers });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ added: 1, existing: 0, missing: 0, failed: 0 });
+    expect(qb.addTorrent).toHaveBeenCalledExactlyOnceWith(release('two', '').torrentURL);
+    await app.close();
+  });
+
+  it('requires an authorized client and a saved feed URL for an explicit series download', async () => {
+    const { rss, qb } = setup();
+    await rss.save(42, { ...preference, enabled: false });
+    const app = testApp({}, { apiToken: 'local', rss: { downloads: rss, allowedClients: ['127.0.0.1'] } });
+    const request = { method: 'POST' as const, url: '/api/subjects/42/rss/download-all', payload: { url: feedUrl } };
+    const headers = { 'x-bwp-token': 'local' };
+    expect((await app.inject(request)).statusCode).toBe(403);
+    expect((await app.inject({ ...request, headers, remoteAddress: '100.64.0.2' })).statusCode).toBe(403);
+    expect((await app.inject({ ...request, headers, payload: {} })).statusCode).toBe(400);
+    expect((await app.inject({ ...request, headers, payload: { url: 42 } })).statusCode).toBe(400);
+    expect(qb.addTorrent).not.toHaveBeenCalled();
+    const result = await app.inject({ ...request, headers });
+    expect(result.statusCode).toBe(200);
+    expect(result.json()).toMatchObject({ added: 1, failed: 0 });
+    expect(qb.addTorrent).toHaveBeenCalledExactlyOnceWith(release('old', '').torrentURL);
+    expect((await rss.get(42)).binding?.enabled).toBe(false);
+    await app.close();
+  });
+
+  it('uses the qBittorrent session cookie and supports its newer 204 login response', async () => {
+    const send = vi.fn<typeof fetch>(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/auth/login')) {
+        expect(init?.body?.toString()).toBe('username=rss-user&password=rss-secret');
+        return new Response(null, { status: 204, headers: { 'set-cookie': 'QBT_SID_8082=session; HttpOnly' } });
+      }
+      expect(new Headers(init?.headers).get('Cookie')).toBe('QBT_SID_8082=session');
+      if (path.endsWith('/rss/items')) return Response.json({ folder: { mikan: { url: feedUrl, articles: [] } } });
+      return new Response('Ok.');
+    });
+    const client = createQbRssClient({ url: 'http://127.0.0.1:8082', username: 'rss-user', password: 'rss-secret' }, send);
+    expect(await client.items()).toEqual([{ url: feedUrl, articles: [] }]);
+    await client.addTorrent(release('wanted', '').torrentURL);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2][1]?.body?.toString()).toContain('urls=https');
+  });
+});

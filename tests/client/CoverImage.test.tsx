@@ -9,6 +9,14 @@ const original = 'https://lain.bgm.tv/pic/cover/l/63/4e/357961_RtPiz.jpg';
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('CoverImage recovery', () => {
+  it('uses the HTTPS cover cache for legacy calendar artwork', () => {
+    const url = 'https://lain.bgm.tv/pic/cover/c/1c/b4/390200_Z9jPp.jpg';
+    render(<CoverImage src={url.replace('https:', 'http:')} alt="封面" />);
+    expect(screen.getByRole('img')).toHaveAttribute('src', '/api/images/cover?url=' + encodeURIComponent(url));
+    fireEvent.error(screen.getByRole('img'));
+    expect(screen.getByRole('img')).toHaveAttribute('src', url);
+  });
+
   it('uses the same-origin cached endpoint for Bangumi covers', () => {
     render(<CoverImage src={source} alt="封面" />);
     expect(screen.getByRole('img')).toHaveAttribute('src', `/api/images/cover?url=${encodeURIComponent(source)}`);

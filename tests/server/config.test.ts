@@ -23,6 +23,24 @@ describe('loadConfig', () => {
     }
   });
 
+  it('only advertises a WebDAV address without embedded credentials or tokens', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bwp-webdav-'));
+    const keys = ['BWP_QB_RSS_URL', 'BWP_QB_RSS_USER', 'BWP_QB_RSS_PASSWORD', 'BWP_WEBDAV_USER', 'BWP_WEBDAV_URL'];
+    const before = keys.map(key => process.env[key]);
+    try {
+      keys.forEach(key => { process.env[key] = 'test'; });
+      for (const url of ['https://test:secret@host/', 'http://host/?token=test', 'file:///secret', 'invalid']) {
+        process.env.BWP_WEBDAV_URL = url;
+        expect(loadConfig(dir).rss?.webdav).toBeUndefined();
+      }
+      process.env.BWP_WEBDAV_URL = 'http://localhost:8787';
+      expect(loadConfig(dir).rss?.webdav).toEqual({ url: 'http://localhost:8787/', username: 'test' });
+    } finally {
+      keys.forEach((key, i) => restoreEnv(key, before[i]));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('listens on loopback by default', () => {
     const previousHost = process.env.HOST;
     process.env.HOST = '';

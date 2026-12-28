@@ -10,6 +10,9 @@ import { createTokenStore } from './keychain.js';
 import { getRuntimePlatform, isBackgroundServiceInstalled } from './launch-agent.js';
 import { createSystemNotifier } from './notifier.js';
 import { createOAuthManager } from './oauth.js';
+import { createQbRssClient, createRssDownloads } from './rss-downloads.js';
+import { createMikanLookup } from './mikan.js';
+import { createMediaLibrary } from './media.js';
 import { startScheduler } from './scheduler.js';
 
 const config = loadConfig();
@@ -36,6 +39,8 @@ const auth = createOAuthManager({
 });
 
 const client = createBangumiClient({
+  // The durable queue handles retries for user writes.
+  writeMaxRetries: 0,
   getAccessToken: () => auth.getAccessToken(),
   onUnauthorized: async (token) => { await auth.invalidateAccessToken?.(token); },
   userAgent: config.userAgent
@@ -48,7 +53,26 @@ const dashboard = createDashboardService({
 });
 const staticRoot = resolve(process.cwd(), 'dist/client');
 
+const rss = (() => {
+  if (!config.rss) return undefined;
+  try {
+    const qb = createQbRssClient(config.rss);
+    const downloads = createRssDownloads(repository, qb);
+    const media = config.rss.mediaRoot ? createMediaLibrary(repository, qb, {
+      root: config.rss.mediaRoot, vlcRoot: config.rss.vlcRoot, webdav: config.rss.webdav,
+      forgetEpisode: downloads.forgetEpisode
+    }) : undefined;
+    return {
+      downloads, media, lookup: createMikanLookup(repository), allowedClients: config.rss.allowedClients,
+      authority: config.host.startsWith('100.') ? `${config.host}:${config.port}` : undefined
+    };
+  } catch {
+    process.stderr.write('Watch Planner RSS: qBittorrent 转发地址配置无效\n');
+    return undefined;
+  }
+})();
 const app = buildApp({
+  rss,
   auth,
   dashboard,
   settings: {
@@ -67,22 +91,35 @@ const app = buildApp({
   }
 });
 
-startScheduler({
-  dashboard,
-  repository,
-  notifier: createSystemNotifier(),
-  cronExpression: config.reminderCron,
-  notificationsEnabled: async () => config.notificationsEnabled
-});
+async function start() {
+  // A second instance that cannot bind must not replay writes or send reminders.
+  await app.listen({ host: config.host, port: config.port });
+  if (config.rss?.vlcRoot && rss?.media) {
+    const refreshVlc = () => void rss.media!.list().catch(() => app.log.warn('共享目录暂时无法刷新。'));
+    refreshVlc();
+    setInterval(refreshVlc, 60_000).unref();
+  }
+  startScheduler({
+    dashboard,
+    repository,
+    notifier: createSystemNotifier(),
+    cronExpression: config.reminderCron,
+    pollRss: rss ? () => rss.downloads.poll().catch(() => app.log.warn('Watch Planner RSS: qBittorrent 本轮下载检查失败')) : undefined,
+    notificationsEnabled: async () => config.notificationsEnabled
+  });
+  dashboard.resumePendingOperations();
 
-const calibrationKey = 'sync_calibration_incremental_v1';
-void auth.getAuthStatus().then(async (status) => {
-  if (!status.authenticated || await repository.getSetting(calibrationKey)) return;
-  await dashboard.syncNow('full');
-  await repository.setSetting(calibrationKey, new Date().toISOString());
-}).catch(() => undefined);
+  const calibrationKey = 'sync_calibration_incremental_v1';
+  void auth.getAuthStatus().then(async (status) => {
+    if (!status.authenticated || await repository.getSetting(calibrationKey)) return;
+    await dashboard.syncNow('full');
+    await repository.setSetting(calibrationKey, new Date().toISOString());
+  }).catch(() => undefined);
+}
 
-app.listen({ host: config.host, port: config.port }).catch((error) => {
+void start().catch(async (error) => {
   app.log.error(error);
   process.exitCode = 1;
+  await app.close();
+  repository.close();
 });

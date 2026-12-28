@@ -4,11 +4,11 @@ import type { DashboardService, DashboardData, BacklogData, EpisodeRow } from '.
 import type { Repository } from '../../src/server/db.js';
 import type { Notifier } from '../../src/server/notifier.js';
 
-const cronState = vi.hoisted(() => ({ callback: null as (() => void) | null, stop: vi.fn() }));
+const cronState = vi.hoisted(() => ({ callbacks: new Map<string, () => void | Promise<void>>(), stop: vi.fn() }));
 vi.mock('node-cron', () => ({
   default: {
-    schedule: vi.fn((_expression: string, callback: () => void) => {
-      cronState.callback = callback;
+    schedule: vi.fn((expression: string, callback: () => void | Promise<void>) => {
+      cronState.callbacks.set(expression, callback);
       return { stop: cronState.stop };
     })
   }
@@ -18,7 +18,7 @@ const now = new Date('2026-07-19T12:00:00.000Z');
 
 describe('runReminderCheck', () => {
   beforeEach(() => {
-    cronState.callback = null;
+    cronState.callbacks.clear();
     cronState.stop.mockClear();
   });
 
@@ -102,6 +102,62 @@ describe('runReminderCheck', () => {
     expect(dashboard.getBacklog).not.toHaveBeenCalled();
   });
 
+  it('recovers a persisted outage after restart and stops retrying when the flag clears', async () => {
+    const getSetting = vi.fn().mockResolvedValueOnce('true').mockResolvedValueOnce('true').mockResolvedValue(null);
+    const dashboard = dashboardService({
+      syncNow: vi.fn().mockRejectedValueOnce(new Error('still offline')).mockResolvedValue({ subjectsSynced: 0, episodesSynced: 0 })
+    });
+    const scheduler = startScheduler({
+      dashboard, repository: repositoryStub({ getSetting }), notifier: notifierStub(),
+      cronExpression: '0 20 * * *', notificationsEnabled: async () => false, clock: () => now
+    });
+    const tick = cronState.callbacks.get('*/10 * * * *')!;
+    await tick();
+    await tick();
+    await tick();
+    expect(getSetting).toHaveBeenCalledWith('sync_retry_pending');
+    expect(dashboard.syncNow).toHaveBeenCalledTimes(2);
+    expect(dashboard.syncNow).toHaveBeenCalledWith('incremental');
+    expect(dashboard.getDashboard).not.toHaveBeenCalled();
+    scheduler.stop();
+  });
+
+  it('skips background recovery during and immediately after another sync', async () => {
+    const dashboard = dashboardService({
+      getSyncStatus: vi.fn().mockReturnValueOnce({ state: 'running' })
+        .mockReturnValue({ state: 'error', completedAt: now.toISOString() })
+    });
+    let time = now.getTime();
+    const scheduler = startScheduler({
+      dashboard, repository: repositoryStub({ getSetting: async () => 'true' }), notifier: notifierStub(),
+      cronExpression: '0 20 * * *', notificationsEnabled: async () => false, clock: () => new Date(time)
+    });
+    const tick = cronState.callbacks.get('*/10 * * * *')!;
+    await tick();
+    time += 60_000;
+    await tick();
+    expect(dashboard.syncNow).not.toHaveBeenCalled();
+    time += 600_000;
+    await tick();
+    expect(dashboard.syncNow).toHaveBeenCalledOnce();
+    scheduler.stop();
+  });
+
+  it('runs the RSS callback independently and stops all scheduled tasks', async () => {
+    const pollRss = vi.fn(async () => undefined);
+    const dashboard = dashboardService();
+    const scheduler = startScheduler({
+      dashboard, repository: repositoryStub(), notifier: notifierStub(),
+      cronExpression: '0 20 * * *', notificationsEnabled: async () => false, pollRss
+    });
+
+    await cronState.callbacks.get('*/5 * * * *')?.();
+    expect(pollRss).toHaveBeenCalledOnce();
+    expect(dashboard.syncNow).not.toHaveBeenCalled();
+    scheduler.stop();
+    expect(cronState.stop).toHaveBeenCalledTimes(3);
+  });
+
   it('contains a scheduled sync failure and keeps the cron task alive', async () => {
     const dashboard = dashboardService({ syncNow: vi.fn(async () => { throw new Error('offline'); }) });
     const scheduler = startScheduler({
@@ -112,17 +168,18 @@ describe('runReminderCheck', () => {
       notificationsEnabled: async () => true
     });
 
-    cronState.callback?.();
+    cronState.callbacks.get('0 20 * * *')?.();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(dashboard.syncNow).toHaveBeenCalledOnce();
     scheduler.stop();
-    expect(cronState.stop).toHaveBeenCalledOnce();
+    expect(cronState.stop).toHaveBeenCalledTimes(2);
   });
 });
 
 function dashboardService(overrides: Partial<DashboardService> = {}): DashboardService {
   return {
+    getSyncStatus: vi.fn().mockReturnValue({ state: 'idle', completedAt: null }),
     getDashboard: vi.fn(async () => dashboardData([episode()])),
     getBacklog: vi.fn(async () => backlogData([taskEpisode()])),
     syncNow: vi.fn(async () => ({ subjectsSynced: 0, episodesSynced: 0 })),

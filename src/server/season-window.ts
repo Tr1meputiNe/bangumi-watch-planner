@@ -1,7 +1,7 @@
 import type { SeasonCatalog, SeasonWindow } from './types.js';
-import { shiftAirDate } from './broadcast-schedule.js';
+import { isValidDate, shiftAirDate } from '../shared/date.js';
 
-const YUC_WIKI_BASE_URL = 'http://yuc.wiki';
+const YUC_WIKI_BASE_URL = 'https://yuc.wiki';
 
 export function seasonKeyForDate(date: Date): string {
   const parts = new Intl.DateTimeFormat('en', {
@@ -33,7 +33,7 @@ export function yucWikiUrlForSeason(seasonKey: string): string {
 
 export function buildSeasonWindow(today: string, current: SeasonCatalog, previous: SeasonCatalog): SeasonWindow {
   const normalDates = [...current.entries.values()]
-    .filter((item) => item.seasonKind === 'new' && isValidDateString(item.normalPremiereDate))
+    .filter((item) => item.seasonKind === 'new' && isValidDate(item.normalPremiereDate))
     .map((item) => item.normalPremiereDate)
     .sort();
   const anchorDate = normalDates[0] ?? firstDateOfSeason(current.seasonKey);
@@ -58,14 +58,12 @@ export function buildSeasonWindow(today: string, current: SeasonCatalog, previou
   };
 }
 
-function firstDateOfSeason(seasonKey: string): string {
+export function earliestPremiereDate(seasonKey: string): string {
+  return shiftAirDate(firstDateOfSeason(seasonKey), -14);
+}
+
+export function firstDateOfSeason(seasonKey: string): string {
   const [, year, quarter] = seasonKey.match(/^(\d{4})Q([1-4])$/) ?? [];
   const month = (Number(quarter) - 1) * 3 + 1;
   return `${year}-${String(month).padStart(2, '0')}-01`;
-}
-
-function isValidDateString(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const date = new Date(`${value}T00:00:00Z`);
-  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }

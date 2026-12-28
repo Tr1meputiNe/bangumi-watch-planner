@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createRepository, type Repository } from '../../src/server/db.js';
+import type { EpisodeRow } from '../../src/server/types.js';
 
 describe('repository', () => {
   let tempDir: string;
@@ -304,12 +305,34 @@ describe('repository', () => {
     migrated.close();
   });
 
+  it('keeps the special finale in progress only, even when loading multiple collection states', async () => {
+    for (const id of [1, 2, 3]) {
+      await repository.upsertSubject({ ...baseSubject(), id, eps: 3, plannerMode: id === 3 ? 'seasonal' : 'backlog',
+        collectionType: id === 2 ? 4 : 3 });
+    }
+    await repository.replaceSubjectEpisodes(1, [
+      episode({ id: 13, sort: 3, ep: 0, episodeType: 1 }),
+      episode({ id: 12, sort: 2, ep: 2, airdate: '2026-07-01' }),
+      episode({ id: 11, sort: 1, ep: 1, collectionType: 2 })
+    ]);
+    await repository.replaceSubjectEpisodes(3, [episode({ id: 31, subjectId: 3 })]);
+
+    const [active, held] = await repository.listSubjectsByMode('backlog', [3, 4]);
+    expect(active).toMatchObject({
+      id: 1, nextEpisode: { id: 12 }, mainEpisodes: [{ id: 11 }, { id: 12 }],
+      progressEpisodes: [{ id: 11 }, { id: 12 }, { id: 13 }],
+      unwatchedMainEpisodes: [{ id: 12 }], unwatchedMainEpisodeCount: 1, unwatchedProgressEpisodeCount: 2
+    });
+    expect(held).toMatchObject({ id: 2, nextEpisode: null, progressEpisodes: [], unwatchedMainEpisodeCount: 0 });
+    expect(await repository.listSubjectsByMode('seasonal', [4])).toEqual([]);
+  });
+
   it('separates seasonal, backlog, held, wishlist, and completed subjects', async () => {
     for (const subject of [
       { id: 1, name: 'Seasonal', nameCn: 'Seasonal' },
       { id: 2, name: 'Backlog', nameCn: 'Backlog' },
       { id: 3, name: 'Held', nameCn: 'Held' },
-      { id: 4, name: 'Wishlist', nameCn: 'Wishlist', collectionType: 1, plannerMode: null },
+      { id: 4, name: 'Wishlist', nameCn: 'Wishlist', collectionType: 1 as const, plannerMode: null },
       { id: 5, name: 'Completed', nameCn: 'Completed' }
     ]) {
       await repository.upsertSubject({ ...baseSubject(), ...subject });
@@ -577,7 +600,7 @@ describe('repository', () => {
   });
 });
 
-function episode(overrides: Partial<ReturnType<typeof baseEpisode>>) {
+function episode(overrides: Partial<EpisodeRow>): EpisodeRow {
   return { ...baseEpisode(), ...overrides };
 }
 

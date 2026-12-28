@@ -26,6 +26,156 @@
   min-width: 0;
 }
 
+.upcoming-season-panel .wishlist-hero {
+  padding-bottom: 0;
+  margin-bottom: var(--space-block);
+  border: 0;
+}
+
+.season-title, .season-toolbar, .season-picker {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.season-title { align-items: baseline; flex-wrap: wrap; gap: var(--space-copy) var(--space-xs); }
+.season-toolbar { flex-wrap: wrap; justify-content: space-between; margin-bottom: var(--space-row); }
+.season-toolbar input { width: min(100%, 240px); }
+.season-source { display: inline-flex; align-items: center; min-height: 40px; font-size: 13px; text-decoration: none; }
+.season-picker { gap: 4px; padding: 4px; background: var(--surface-soft); border-radius: 10px; }
+.season-picker button {
+  min-height: 40px;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+}
+.season-picker button:hover { color: var(--ink); }
+.season-picker button[aria-pressed="true"] {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--color-accent-text);
+}
+.season-picker button span { font-size: 12px; font-weight: 400; }
+.season-search-link {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-size: 13px;
+  text-decoration: none;
+}
+.season-search-link:hover { background: var(--surface-soft); }
+.season-filters, .season-match-actions, .season-match-dialog form, .season-match-dialog footer > div {
+  display: flex;
+  align-items: center;
+  gap: var(--space-controls);
+}
+.season-filters { min-width: 0; }
+.season-filters button { padding-inline: var(--space-xs); }
+.season-filters button.ghost[aria-pressed=true] {
+  background: var(--color-accent-soft);
+  border-color: currentColor;
+  color: var(--color-accent-text);
+}
+.season-match-actions > button, .season-match-actions > a:only-child { flex: 1; padding-inline: 4px; }
+.season-match-actions > a { min-width: 44px; }
+.upcoming-season-panel .wishlist-item { position: relative; }
+.upcoming-season-panel .wishlist-item > .season-edit-match {
+  position: absolute;
+  inset: 6px auto auto 6px;
+  width: auto;
+  padding: 6px 10px;
+  gap: 5px;
+  background: #18121ccc;
+  color: white;
+  border: 1px solid #fff7;
+  font-size: 12px;
+  backdrop-filter: blur(8px);
+}
+.season-match-dialog {
+  width: min(560px, calc(100vw - 24px));
+  max-width: none;
+  max-height: calc(100dvh - 32px);
+  border: 1px solid var(--line);
+  padding: 0;
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 14px;
+  box-shadow: 0 16px 80px #13081838;
+}
+.season-match-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.season-match-dialog::backdrop { background: #15101d9c; backdrop-filter: blur(5px); }
+body:has(.season-match-dialog[open]) { overflow: hidden; }
+.season-match-dialog > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-controls) var(--space-xs) var(--space-controls) var(--space-inset);
+  border-bottom: 1px solid var(--line);
+}
+.season-match-dialog > header button { border: none; width: 44px; padding: 0; }
+.match-content {
+  display: grid;
+  gap: var(--space-block);
+  padding: var(--space-block) var(--space-inset);
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.match-source { display: grid; gap: var(--space-copy); }
+.match-source > strong { font-size: 15px; line-height: 1.5; }
+.match-source p { display: flex; flex-wrap: wrap; gap: var(--space-copy) var(--space-xs); }
+.season-match-dialog p { font-size: 13px; line-height: 1.6; color: var(--muted); }
+.season-match-dialog p[role=alert] { color: var(--color-error); }
+.match-search { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-copy); }
+.match-search > div { display: flex; align-items: center; justify-content: space-between; gap: var(--space-copy); }
+.match-search label { font-size: 13px; line-height: 1.5; color: var(--muted); }
+.match-search button.ghost { padding: 0 4px; min-height: 40px; border: none; font-size: 13px; color: var(--color-cyan); }
+.season-match-dialog input { flex: 1; min-width: 0; }
+.match-meta { display: flex; flex-wrap: wrap; column-gap: var(--space-controls); white-space: nowrap; }
+.match-results { display: grid; gap: var(--space-controls); }
+.match-result { display: flex; align-items: center; min-width: 0; }
+.match-result > a { display: grid; width: 44px; height: 44px; place-items: center; color: var(--muted); }
+.match-result > a:hover { color: var(--color-cyan); }
+.match-result > button {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-controls);
+  white-space: normal;
+  text-align: left;
+  justify-content: flex-start;
+  font-weight: 400;
+}
+.match-result > button:disabled { opacity: .75; }
+.match-result > button.ghost[aria-pressed=true] { color: var(--color-accent-text); border-color: currentColor; background: var(--color-accent-soft); }
+.match-poster { flex: 0 0 48px; height: 64px; background: var(--surface-soft); border-radius: 5px; overflow: hidden; }
+.match-poster img { width: 100%; height: 100%; object-fit: cover; }
+.match-info { display: grid; flex: 1; min-width: 0; font-size: 12px; gap: var(--space-copy); line-height: 1.5; }
+.match-info strong { font-size: 14px; color: var(--ink); }
+.season-match-dialog > footer {
+  display: grid;
+  gap: var(--space-controls);
+  padding: var(--space-xs) var(--space-inset) var(--space-block);
+  border-top: 1px solid var(--line);
+}
+.season-match-dialog footer p { overflow-wrap: anywhere; max-height: 15dvh; overflow-y: auto; }
+.season-match-dialog footer > div { justify-content: flex-end; }
+.season-match-dialog footer .ghost { margin-right: auto; }
+@media (max-width: 500px) {
+  .season-match-dialog form button { padding-inline: 10px; }
+  .season-match-dialog footer button { flex: 1; }
+  .match-poster { flex-basis: 40px; height: 56px; }
+}
+
+@media (max-width: 760px) {
+  .season-filters, .season-toolbar input, .season-picker { width: 100%; }
+  .season-picker button { flex: 1; padding: 6px 0; flex-direction: column; gap: var(--space-copy); }
+  .upcoming-season-panel .wishlist-hero { row-gap: var(--space-copy); }
+}
+
 .secondary-page .wishlist-filters :is(input, select) {
   width: 100%;
   min-width: 0;
@@ -49,7 +199,7 @@
   flex: 1;
   flex-direction: column;
   align-items: stretch;
-  padding-bottom: 12px;
+  padding-bottom: var(--space-xs);
 }
 
 .secondary-page .wishlist-title {
@@ -146,12 +296,19 @@
 @media (max-width: 39.999rem) {
   .secondary-page .wishlist-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 20px 12px;
+    gap: var(--space-section) var(--space-cards);
   }
 
   .secondary-page .calendar-subject {
-    grid-template-columns: 64px 40px minmax(0, 1fr);
-    column-gap: 10px;
+    grid-template-columns: 66px 40px minmax(0, 1fr);
+    column-gap: var(--space-controls);
+  }
+
+  .secondary-page .calendar-edit-button { min-height: 44px; }
+
+  .secondary-page .calendar-air span {
+    white-space: normal;
+    font-size: 10px;
   }
 
   .secondary-page .calendar-cover {
@@ -167,8 +324,20 @@
   }
 }
 
+@media (max-width: 25rem) {
+  .secondary-page .calendar-correction-form { grid-template-columns: minmax(0, 1fr); }
+}
+
 @media (max-width: 22.499rem) {
-  .secondary-page .calendar-correction-form {
-    grid-template-columns: minmax(0, 1fr);
+  .secondary-page .calendar-subject {
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: var(--space-controls) var(--space-xs);
   }
+  .secondary-page .calendar-air {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: baseline;
+    gap: var(--space-controls);
+  }
+  .secondary-page .held-subject-row .backlog-subject-actions button { padding-inline: 8px; }
 }

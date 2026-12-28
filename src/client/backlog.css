@@ -1,7 +1,7 @@
 .free-backlog {
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: var(--space-section);
   min-width: 0;
   color: var(--color-ink);
   font-family: var(--font-body);
@@ -28,8 +28,7 @@
 }
 
 .free-backlog-hero {
-  padding: 4px 0 0;
-  gap: 20px;
+  gap: var(--space-block);
 }
 
 .free-backlog-hero h1 {
@@ -42,7 +41,7 @@
 
 .free-backlog-hero p,
 .free-backlog-section-heading p {
-  margin: 7px 0 0;
+  margin: var(--space-controls) 0 0;
   color: var(--color-muted);
   font-size: 13px;
   line-height: 1.8;
@@ -116,7 +115,7 @@
 }
 
 .free-backlog-recent-section {
-  padding: 18px 0;
+  padding-block: var(--space-row) var(--space-xs);
   border-block: 1px solid var(--color-rule);
 }
 
@@ -160,8 +159,8 @@
 }
 
 .free-backlog-library-heading {
-  gap: 18px;
-  margin-bottom: 22px;
+  gap: var(--space-block);
+  margin-bottom: var(--space-block);
 }
 
 .free-backlog-library-heading > .free-backlog-title-line {
@@ -235,7 +234,7 @@
   display: grid;
   grid-template-columns: repeat(var(--backlog-columns), minmax(0, 1fr));
   align-items: stretch;
-  gap: 28px 22px;
+  gap: var(--space-section) var(--space-cards);
   min-width: 0;
 }
 
@@ -293,7 +292,7 @@
   flex: 1;
   flex-direction: column;
   min-width: 0;
-  padding: 13px 0 12px;
+  padding-block: var(--space-xs);
 }
 
 .free-backlog-card h3 {
@@ -317,8 +316,7 @@
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  min-height: 1.6em;
-  margin: 4px 0 0;
+  margin: var(--space-copy) 0 0;
   overflow: hidden;
   overflow-wrap: anywhere;
   color: var(--color-muted);
@@ -326,13 +324,14 @@
   line-height: 1.6;
 }
 
+.free-backlog-original-name:empty { display: none; }
+
 .free-backlog-progress {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 34px;
   margin-top: auto;
-  padding-top: 12px;
+  padding-top: var(--space-controls);
   color: var(--color-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -360,7 +359,7 @@
 
 .free-backlog-card-actions {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 40px;
+  grid-template-columns: minmax(0, 1fr) 44px;
   gap: 8px;
   margin-top: auto;
 }
@@ -413,7 +412,7 @@
   flex: 0 0 260px;
   align-items: start;
   gap: 12px;
-  padding: 10px 12px 10px 10px;
+  padding: var(--space-xs);
   border: 1px solid var(--color-rule);
   border-radius: var(--radius-card);
   background: var(--color-surface);
@@ -455,13 +454,6 @@
 
 .free-backlog-card.is-compact .free-backlog-progress-track {
   max-width: 60px;
-}
-
-.free-backlog-next {
-  margin: 6px 0 0;
-  color: var(--color-muted);
-  font-size: 11px;
-  line-height: 1.6;
 }
 
 .free-backlog-discovery .free-backlog-section-heading {
@@ -516,7 +508,9 @@
 }
 
 .free-backlog-details-inner {
-  padding: 22px 24px;
+  display: grid;
+  gap: var(--space-block);
+  padding: var(--space-inset);
   border: 1px solid var(--color-rule);
   border-radius: var(--radius-card);
   background: var(--color-surface);
@@ -565,20 +559,12 @@
   font-size: 12px;
 }
 
-.watch-progress-grid .watch-episode-button {
-  width: auto;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 0 7px;
-}
-
 .free-backlog-manual-complete {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 12px;
-  margin-top: 18px;
-  padding-top: 16px;
+  padding-top: var(--space-block);
   border-top: 1px solid var(--color-rule);
   color: var(--color-muted);
   font-size: 12px;
@@ -639,12 +625,12 @@
     width: auto;
   }
   .free-backlog-sort {
-    width: 118px;
-    font-size: 11px;
+    width: 120px;
+    font-size: 14px;
     padding-inline: 7px;
   }
   .free-backlog-library {
-    gap: 24px 16px;
+    gap: var(--space-section) var(--space-cards);
   }
   .free-backlog-card h3 {
     font-size: 13px;
@@ -653,16 +639,14 @@
     padding-top: 11px;
   }
   .free-backlog-card-actions {
-    grid-template-columns: minmax(0, 1fr) 36px;
-    gap: 6px;
+    gap: var(--space-copy);
   }
   .free-backlog-card-actions button {
-    font-size: 11px;
-    padding-inline: 5px;
+    font-size: 12px;
+    padding-inline: 4px;
   }
-  .free-backlog-details-inner {
-    padding: 16px;
-  }
+  .free-backlog-details-heading > button { min-height: 44px; }
+  .free-backlog-search input { font-size: 16px; }
   .free-backlog-details-heading {
     gap: 10px;
   }
@@ -672,7 +656,7 @@
   .free-backlog-details-heading h3 span {
     display: block;
     margin-left: 0;
-    margin-top: 3px;
+    margin-top: var(--space-copy);
   }
 }
 

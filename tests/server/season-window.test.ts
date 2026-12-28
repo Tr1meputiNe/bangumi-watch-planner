@@ -31,7 +31,7 @@ describe('season window', () => {
     expect(seasonKeyForDate(new Date('2026-06-30T16:30:00Z'))).toBe('2026Q3');
     expect(previousSeasonKey('2026Q1')).toBe('2025Q4');
     expect(nextSeasonKey('2026Q4')).toBe('2027Q1');
-    expect(yucWikiUrlForSeason('2026Q3')).toBe('http://yuc.wiki/202607/');
+    expect(yucWikiUrlForSeason('2026Q3')).toBe('https://yuc.wiki/202607/');
   });
 
   it('keeps old and new quarters for fourteen natural days', () => {

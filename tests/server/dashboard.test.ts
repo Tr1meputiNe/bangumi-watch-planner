@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { canAutoComplete, createDashboardService } from '../../src/server/dashboard.js';
 import type {
   AnimeSearchSubject,
@@ -13,8 +13,192 @@ import type {
   SyncProgress
 } from '../../src/server/types.js';
 import { createRepository, type Repository } from '../../src/server/db.js';
+import { BangumiApiError } from '../../src/server/bangumi-client.js';
 
 describe('dashboard service', () => {
+  it('checks the session before a shared sync starts fetching remote data', async () => {
+    let finish!: () => void;
+    const maintainSession = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const getAnimeCollections = vi.fn(async () => ({ total: 0, data: [] }));
+    const service = createDashboardService({ auth: { ...authStatus(), maintainSession }, client: client({ getAnimeCollections }), repository: repository() });
+    expect(maintainSession).not.toHaveBeenCalled();
+    const a = service.syncNow('incremental');
+    const b = service.syncNow('incremental');
+    await vi.waitFor(() => expect(maintainSession).toHaveBeenCalledOnce());
+    expect(getAnimeCollections).not.toHaveBeenCalled();
+    finish();
+    await Promise.all([a, b]);
+    expect(getAnimeCollections).toHaveBeenCalled();
+    expect(maintainSession).toHaveBeenCalledOnce();
+  });
+
+  it.each(['incremental', 'full'] as const)('still uses a valid session if the %s sync precheck temporarily fails', async (mode) => {
+    const maintainSession = vi.fn(async () => { throw new Error('temporary Keychain or network outage'); });
+    const getAnimeCollections = vi.fn(async () => ({ total: 0, data: [] }));
+    const service = createDashboardService({ auth: { ...authStatus(), maintainSession }, client: client({ getAnimeCollections }), repository: repository() });
+    await expect(service.syncNow(mode)).resolves.toMatchObject({ subjectsSynced: 0 });
+    expect(maintainSession).toHaveBeenCalledOnce();
+    expect(getAnimeCollections).toHaveBeenCalled();
+  });
+
+  it.each([
+    [401, 'Bangumi 授权已失效，请重新连接'],
+    [403, 'Bangumi 拒绝了请求，请检查授权权限'],
+    [429, 'Bangumi 请求过于频繁，请稍后重试'],
+    [504, 'Bangumi 请求超时，请稍后重试'],
+    [503, 'Bangumi 服务暂时不可用（HTTP 503），请稍后重试']
+  ])('distinguishes sync failure %s without exposing the upstream body', async (status, message) => {
+    const service = createDashboardService({ auth: authStatus(), client: client({
+      getAnimeCollections: async () => { throw new BangumiApiError('private upstream body', status as number); }
+    }), repository: repository() });
+    await expect(service.syncNow()).rejects.toMatchObject({ message });
+  });
+
+  it('persists and publishes an auth status failure with a safe reason', async () => {
+    const repo = createRepository(':memory:');
+    try {
+      const service = createDashboardService({ auth: { ...authStatus(), getAuthStatus: async () => {
+        throw Object.assign(new Error('系统钥匙串暂时不可用，请稍后重试'), { statusCode: 503, expose: true });
+      } }, client: client(), repository: repo });
+      await expect(service.syncNow()).rejects.toThrow('系统钥匙串暂时不可用，请稍后重试');
+      expect((await service.getDashboard()).lastError).toBe('系统钥匙串暂时不可用，请稍后重试');
+      expect(service.getSyncStatus()).toMatchObject({ state: 'error', error: '系统钥匙串暂时不可用，请稍后重试' });
+    } finally { repo.close(); }
+  });
+
+  it.each([
+    'Anime collection sync requires an authoritative season window',
+    'Anime collection sync requires a non-empty authoritative season window',
+    'Changed active collections require an authoritative season window'
+  ])('explains an unavailable season catalog: %s', async (message) => {
+    const service = createDashboardService({ auth: authStatus(), client: client(), repository: repository(), syncCollections: async () => { throw new Error(message); } });
+    await expect(service.syncNow()).rejects.toThrow('无法获取季度番剧列表（Yuc Wiki），请稍后重试；已保留本地数据');
+  });
+
+  it('does not keep a cloud sync running while a collection edit is deferred', async () => {
+    vi.useFakeTimers();
+    const repo = createRepository(':memory:');
+    try {
+      const service = createDashboardService({
+        auth: authStatus(), repository: repo,
+        client: client({ addSubjectToWatching: vi.fn().mockRejectedValue(new BangumiApiError('timeout', 504)) })
+      });
+      await service.addSubjectToWatching(123);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await repo.countPendingOperations()).toBe(1);
+      expect(service.getSyncStatus().state).not.toBe('running');
+      expect(await repo.getSetting('sync_retry_pending')).toBe('true');
+      expect(service.getSyncStatus().retryPending).toBe(true);
+      expect((await service.getSyncDiagnostics()).retryPending).toBe(true);
+    } finally { vi.useRealTimers(); repo.close(); }
+  });
+
+  it('persists a background recovery request only until Bangumi is reachable', async () => {
+    const repo = createRepository(':memory:');
+    try {
+      const syncCollections = vi.fn().mockRejectedValueOnce(new BangumiApiError('timeout', 504, undefined, 'timeout'))
+        .mockResolvedValueOnce({ subjectsSynced: 0, episodesSynced: 0 })
+        .mockRejectedValueOnce(new BangumiApiError('auth', 401));
+      const service = createDashboardService({ auth: authStatus(), client: client(), repository: repo, syncCollections });
+      await expect(service.syncNow()).rejects.toThrow();
+      expect(await repo.getSetting('sync_retry_pending')).toBe('true');
+      expect(service.getSyncStatus().retryPending).toBe(true);
+      await service.syncNow();
+      expect(await repo.getSetting('sync_retry_pending')).not.toBe('true');
+      expect(service.getSyncStatus().retryPending).not.toBe(true);
+      await expect(service.syncNow()).rejects.toThrow();
+      expect(await repo.getSetting('sync_retry_pending')).not.toBe('true');
+    } finally { repo.close(); }
+  });
+
+  it('publishes recovery even when the successful sync changed no subjects', async () => {
+    const listener = vi.fn();
+    const syncCollections = vi.fn().mockRejectedValueOnce(new BangumiApiError('private', 429))
+      .mockResolvedValue({ subjectsSynced: 0, episodesSynced: 0, changedSubjectIds: [] });
+    const service = createDashboardService({ auth: authStatus(), client: client(), repository: repository(), syncCollections });
+    const unsubscribe = service.subscribe(listener);
+    try {
+      await expect(service.syncNow()).rejects.toThrow('Bangumi 请求过于频繁');
+      await service.syncNow();
+      expect(listener).toHaveBeenCalledWith(expect.objectContaining({ type: 'data', subjectIds: [], syncStatus: expect.objectContaining({ state: 'idle', error: null }) }));
+    } finally { unsubscribe(); }
+  });
+
+  it('publishes recovery of a persisted failure after restart even with no changes', async () => {
+    const repo = createRepository(':memory:');
+    const listener = vi.fn();
+    let unsubscribe = () => {};
+    try {
+      await repo.setSetting('last_error', 'Bangumi 请求超时，请稍后重试');
+      const service = createDashboardService({ auth: authStatus(), client: client(), repository: repo, syncCollections: async () => {
+        await repo.setSetting('last_error', '');
+        return { subjectsSynced: 0, episodesSynced: 0, changedSubjectIds: [] };
+      } });
+      unsubscribe = service.subscribe(listener);
+      await service.syncNow();
+      expect(listener).toHaveBeenCalledWith(expect.objectContaining({ type: 'data', syncStatus: expect.objectContaining({ state: 'idle', error: null }) }));
+      expect((await service.getDashboard()).lastError).toBeNull();
+    } finally { unsubscribe(); repo.close(); }
+  });
+
+  it('labels an earlier transport failure without replaying the failed collection operation', async () => {
+    const repo = createRepository(':memory:');
+    try {
+      const id = await repo.enqueueOperation({ resourceKey: 'subject:501', kind: 'add_watching', payload: '{}', rollback: '{}', retryUntil: '2026-11-08T00:00:00Z' });
+      await repo.failOperation(id, 'Bangumi API request failed', '2026-11-08T00:01:00Z');
+      const addSubjectToWatching = vi.fn();
+      const service = createDashboardService({ auth: authStatus(), client: client({ addSubjectToWatching }), repository: repo });
+      expect((await service.getSyncDiagnostics()).failedOperations).toEqual([{ id, kind: 'add_watching', error: '无法连接 Bangumi，请检查网络后重试' }]);
+      expect(addSubjectToWatching).not.toHaveBeenCalled();
+      expect((await repo.listFailedOperations())).toHaveLength(1);
+    } finally { repo.close(); }
+  });
+
+  it.each([
+    ['Bangumi API request failed', '无法连接 Bangumi，请检查网络后重试'],
+    ['Bangumi API 403: private upstream body', 'Bangumi 拒绝了请求，请检查授权权限']
+  ])('normalizes persisted and live queued operation errors: %s', async (raw, message) => {
+    const repo = createRepository(':memory:');
+    const listener = vi.fn();
+    let unsubscribe = () => {};
+    try {
+      await repo.setSetting('last_error', raw);
+      const id = await repo.enqueueOperation({ resourceKey: 'subject:501', kind: 'add_watching', payload: '{}', rollback: '{}', retryUntil: '2026-01-01T00:00:00Z' });
+      await repo.rescheduleOperation(id, raw, '2026-01-01T00:00:00Z');
+      const readQueue = vi.spyOn(repo, 'getNextOperation');
+      const service = createDashboardService({ auth: authStatus(), client: client(), repository: repo });
+      expect(readQueue).not.toHaveBeenCalled();
+      unsubscribe = service.subscribe(listener);
+      service.resumePendingOperations();
+      await vi.waitFor(() => expect(listener).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', error: message })));
+      expect(JSON.stringify(listener.mock.calls)).not.toContain('private upstream body');
+    } finally { unsubscribe(); repo.close(); }
+  });
+
+  it('translates a persisted transport error on dashboard load', async () => {
+    const repo = createRepository(':memory:');
+    try {
+      await repo.setSetting('last_error', 'Bangumi API request failed');
+      const service = createDashboardService({ auth: authStatus(), client: client(), repository: repo });
+      expect((await service.getDashboard()).lastError).toBe('无法连接 Bangumi，请检查网络后重试');
+    } finally { repo.close(); }
+  });
+
+  it.each([
+    ['Bangumi API request failed (ECONNRESET)', 'Bangumi 连接被中断（ECONNRESET），请稍后重试'],
+    ['Bangumi API request timed out (UND_ERR_BODY_TIMEOUT)', 'Bangumi 请求超时（UND_ERR_BODY_TIMEOUT），请稍后重试'],
+    ['Bangumi API 403', 'Bangumi 拒绝了请求，请检查授权权限'],
+    ['Bangumi returned invalid JSON response', 'Bangumi 返回的数据异常，请稍后重试']
+  ])('keeps the diagnostic reason readable after persisting an operation: %s', async (raw, message) => {
+    const repo = createRepository(':memory:');
+    try {
+      const id = await repo.enqueueOperation({ resourceKey: 'subject:501', kind: 'add_watching', payload: '{}', rollback: '{}', retryUntil: '2026-01-01T00:00:00Z' });
+      await repo.failOperation(id, raw, '2026-01-01T00:00:00Z');
+      const service = createDashboardService({ auth: authStatus(), client: client(), repository: repo });
+      expect((await service.getSyncDiagnostics()).failedOperations).toEqual([{ id, kind: 'add_watching', error: message }]);
+    } finally { repo.close(); }
+  });
+
   it('acknowledges a failed operation without replaying it and clears its stale warning', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'bwp-failed-operation-'));
     const repository = createRepository(join(directory, 'app.sqlite'));
@@ -46,6 +230,7 @@ describe('dashboard service', () => {
 
   it('checks incrementally while at least one page is connected', async () => {
     vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
     const syncCollections = vi.fn(async () => ({ subjectsSynced: 0, episodesSynced: 0 }));
     const service = createDashboardService({
       auth: authStatus(),
@@ -113,13 +298,37 @@ describe('dashboard service', () => {
       })
     });
 
-    await service.markSubjectEpisodesWatchedThrough(1, 13);
+    expect(await service.markSubjectEpisodesWatchedThrough(1, 13)).toEqual([11, 12, 13]);
 
     expect(markEpisodesWatched).toHaveBeenCalledWith(1, [11, 12, 13]);
     expect(markEpisodeWatched).toHaveBeenCalledTimes(3);
     expect(markEpisodeWatched).toHaveBeenNthCalledWith(1, 11);
     expect(markEpisodeWatched).toHaveBeenNthCalledWith(2, 12);
     expect(markEpisodeWatched).toHaveBeenNthCalledWith(3, 13);
+  });
+
+  it('validates the whole undo before updating watched main episodes only', async () => {
+    const markEpisodesUnwatched = vi.fn();
+    const markEpisodeUnwatched = vi.fn();
+    const service = createDashboardService({
+      auth: authStatus(),
+      client: client({ markEpisodesUnwatched }),
+      repository: repository({
+        listEpisodes: async () => [
+          episode({ id: 11, collectionType: 2 }), episode({ id: 12, collectionType: 0 }),
+          episode({ id: 13, episodeType: 1, collectionType: 2 }), episode({ id: 14, subjectId: 2, collectionType: 2 })
+        ],
+        markEpisodeUnwatched
+      })
+    });
+    for (const id of [13, 14, 999]) {
+      await expect(service.markSubjectEpisodesUnwatched(1, [11, id])).rejects.toMatchObject({ statusCode: 400 });
+    }
+    expect(markEpisodesUnwatched).not.toHaveBeenCalled();
+    expect(markEpisodeUnwatched).not.toHaveBeenCalled();
+    await service.markSubjectEpisodesUnwatched(1, [11, 12, 11]);
+    expect(markEpisodesUnwatched).toHaveBeenCalledExactlyOnceWith(1, [11]);
+    expect(markEpisodeUnwatched).toHaveBeenCalledExactlyOnceWith(11);
   });
 
   it('marks a watched episode unwatched', async () => {
@@ -226,6 +435,48 @@ describe('dashboard service', () => {
     expect(searchAnimeSubjects).toHaveBeenCalledWith('测试');
   });
 
+  it('recognizes older completed and dropped anime by id across pages without importing them into the planner', async () => {
+    const auth = authStatus();
+    const repo = repository();
+    const pageRow = (id: number, type: number) => ({ subject_id: id, type, ep_status: 12, subject: { id, name: '同名作品' } });
+    const rows = [701, 702, 703].map(id => ({ id, name: '同名作品', nameCn: '', airDate: '', eps: 12, image: null, url: '' }));
+    const getAnimeCollections = vi.fn<BangumiClient['getAnimeCollections']>(async (username, type, _limit, offset) => {
+      if (username !== 'sai') return { total: 0, data: [] };
+      if (type === 5) return { total: 1, data: [pageRow(702, 5)] };
+      const all = [...Array.from({ length: 100 }, (_, i) => pageRow(i + 1, 2)), pageRow(701, 2)];
+      return { total: all.length, data: all.slice(offset, offset + 100) };
+    });
+    const service = createDashboardService({ auth, client: client({ getAnimeCollections, searchAnimeSubjects: async () => rows }), repository: repo });
+    const [first, second] = await Promise.all([service.searchAnimeSubjects('同名'), service.searchAnimeSubjects('另一关键词')]);
+    expect(first).toMatchObject([
+      { id: 701, collectionType: 2, watchActionLabel: '已看过', watchAction: null, wishlistAction: null },
+      { id: 702, collectionType: 5, watchActionLabel: '已抛弃', watchAction: null, wishlistAction: null },
+      { id: 703, collectionType: null, watchAction: 'add', wishlistAction: 'add' }
+    ]);
+    expect(second).toEqual(first);
+    await service.searchAnimeSubjects('同名');
+    expect(getAnimeCollections).toHaveBeenCalledTimes(3);
+    expect(await repo.getSubject(701)).toBeNull();
+    auth.getAuthStatus.mockResolvedValue({ authenticated: true, username: 'other', nickname: 'Other', lastSyncAt: null });
+    expect((await service.searchAnimeSubjects('同名'))[0]).toMatchObject({ collectionType: null, watchAction: 'add' });
+  });
+
+  it('preserves queued edits and retries an unavailable history without offering duplicate adds', async () => {
+    const item = { id: 701, name: '测试', nameCn: '', airDate: '', eps: 12, image: null, url: '' };
+    const repo = repository({ pendingSubjectIds: () => [702],
+      getSubject: async id => id === 702 ? subject({ id, collectionType: 3 }) : null });
+    const getAnimeCollections = vi.fn<BangumiClient['getAnimeCollections']>(async (_, type) => type === 2 ? {
+      total: 2, data: [701, 702].map(id => ({ subject_id: id, type: 2, ep_status: 12, subject: { id, name: '测试' } }))
+    } : { total: 0, data: [] });
+    getAnimeCollections.mockRejectedValueOnce(new Error('offline'));
+    const service = createDashboardService({ auth: authStatus(), repository: repo,
+      client: client({ getAnimeCollections, searchAnimeSubjects: async () => [item, { ...item, id: 702 }] }) });
+    expect(await service.searchAnimeSubjects('测试')).toMatchObject([
+      { watchAction: null, wishlistAction: null, watchActionLabel: '收藏状态暂不可用' }, { collectionType: 3 }
+    ]);
+    expect(await service.searchAnimeSubjects('测试')).toMatchObject([{ collectionType: 2 }, { collectionType: 3 }]);
+  });
+
   it('passes calendar loading through to the Bangumi client', async () => {
     const getCalendar = vi.fn(async () => [
       {
@@ -248,7 +499,246 @@ describe('dashboard service', () => {
     expect(getCalendar).toHaveBeenCalled();
   });
 
-  it('returns only Bangumi-confirmed new titles for the next Yuc quarter', async () => {
+  it('browses adjacent calendar seasons over New Year and never queues Yuc-only previews', async () => {
+    const repo = createRepository(':memory:');
+    const getUpcomingSeasonCatalog = vi.fn(async (seasonKey: string) => ({
+      seasonKey, available: true, entries: new Map(), previews: [{
+        seasonKey, name: 'Preview', nameCn: '仅预告', image: null, airTime: '', airWeekday: null,
+        normalPremiereDate: '', sourceType: '原创'
+      }]
+    }));
+    try {
+      const service = createDashboardService({ auth: authStatus(), repository: repo, client: client({ getUpcomingSeasonCatalog }),
+        clock: () => new Date('2026-12-31T15:59:59Z') });
+      expect((await service.getUpcomingSeason(-1)).seasonKey).toBe('2026Q3');
+      expect((await service.getUpcomingSeason(0)).seasonKey).toBe('2026Q4');
+      expect((await service.getUpcomingSeason(2)).seasonKey).toBe('2027Q2');
+      expect(await service.getUpcomingSeason()).toMatchObject({ seasonKey: '2027Q1', items: [{ id: null, action: null }] });
+      await expect(service.addUpcomingToWishlist(123)).rejects.toMatchObject({ statusCode: 404 });
+      expect(await repo.countPendingOperations()).toBe(0);
+      expect(await repo.getSetting('auto_watch_queue')).toBeNull();
+    } finally { repo.close(); }
+  });
+
+  describe('manual season matching', () => {
+    function fixture() {
+      const repo = createRepository(':memory:');
+      onTestFinished(() => repo.close());
+      const preview = (name: string) => ({ name, nameCn: name, image: null, airTime: '', airWeekday: null,
+        normalPremiereDate: '', sourceType: '', seasonKey: '2026Q4' });
+      const previews = [preview('第一部'), preview('第二部')];
+      const catalog = { ...upcomingCatalog(), previews, stale: false };
+      const getAnimeSubject = vi.fn(async (id: number): Promise<AnimeSearchSubject> => ({
+        id, name: 'Anime', nameCn: '作品', image: null, airDate: '', eps: 12, url: 'https://bgm.tv/subject/' + id
+      }));
+      const bgm = client({
+        getUpcomingSeasonCatalog: async seasonKey => seasonKey === catalog.seasonKey ? catalog : {
+          seasonKey, available: true, entries: new Map(), previews: previews.map(p => ({ ...p, seasonKey }))
+        },
+        getAnimeSubject
+      });
+      const restart = () => createDashboardService({ auth: authStatus(), repository: repo, client: bgm, clock: fixedClock });
+      const service = restart();
+      async function input(title: string, subjectId: number) {
+        const row = (await service.getUpcomingSeason()).items.find(item => item.name === title)!;
+        expect(row.id).toBeNull();
+        expect(row.matchKey).toMatch(/^[a-f0-9]{64}$/);
+        return { seasonKey: catalog.seasonKey, matchKey: row.matchKey!, subjectId, previousSubjectId: null };
+      }
+      return { service, repo, bgm, catalog, restart, input, getAnimeSubject };
+    }
+
+    it('persists across refresh, reordering and restarts without altering the remote catalog, collections or queue', async () => {
+      const { service, repo, bgm, catalog, restart, input, getAnimeSubject } = fixture();
+      const match = await input('第一部', 601);
+      await service.saveSeasonMatch(match);
+      expect(getAnimeSubject).toHaveBeenCalledExactlyOnceWith(601);
+      catalog.previews.reverse();
+      catalog.previews[1].airTime = '22:00';
+      const after = restart();
+      const result = await after.getUpcomingSeason();
+      expect(result.items.find(row => row.name === '第一部')).toMatchObject({
+        matchKey: match.matchKey, id: 601, manualMatch: true, action: 'add', autoWatch: false,
+        airTime: '22:00', url: 'https://bgm.tv/subject/601'
+      });
+      expect((await after.getUpcomingSeason(0)).items.every(row => row.id === null)).toBe(true);
+      expect(catalog.entries.has(601)).toBe(false);
+      expect(catalog.previews).toHaveLength(2);
+      expect(getAnimeSubject).toHaveBeenCalledTimes(1);
+      expect(bgm.addSubjectToWishlist).not.toHaveBeenCalled();
+      expect(bgm.setSubjectCollectionType).not.toHaveBeenCalled();
+      expect(await repo.getSubject(601)).toBeNull();
+      expect(await repo.getSetting('auto_watch_queue')).toBeNull();
+      await after.addUpcomingToWishlist(601);
+      await vi.waitFor(() => expect(after.getSyncStatus().state).toBe('idle'));
+      expect(bgm.addSubjectToWishlist).toHaveBeenCalledExactlyOnceWith(601);
+      expect(await repo.getSetting('auto_watch_queue')).toContain('"subjectId":601');
+    });
+
+    it('allows a renamed preview to reclaim its previous ID only after a new confirmation', async () => {
+      const { service, input, catalog } = fixture();
+      const first = await input('第一部', 601);
+      await service.saveSeasonMatch(first);
+      const oldTitle = catalog.previews[0];
+      catalog.previews[0] = { ...oldTitle, name: '新的译名', nameCn: '新的译名' };
+      const renamed = await input('新的译名', 601);
+      await service.saveSeasonMatch(renamed);
+      catalog.previews.push(oldTitle);
+      const page = await service.getUpcomingSeason();
+      expect(page.items.find(row => row.matchKey === renamed.matchKey)).toMatchObject({ id: 601, manualMatch: true });
+      expect(page.items.find(row => row.matchKey === first.matchKey)).toMatchObject({ id: null });
+    });
+
+    it('uses collection status for the chosen anime and supports correcting or clearing the match', async () => {
+      const { service, repo, input, getAnimeSubject } = fixture();
+      const match = await input('第一部', 601);
+      await repo.upsertSubject(subject({ id: 601, collectionType: 3 }));
+      await service.saveSeasonMatch(match);
+      expect((await service.getUpcomingSeason()).items.find(row => row.id === 601)).toMatchObject({
+        collectionType: 3, action: null, actionLabel: '已在看'
+      });
+      await service.saveSeasonMatch({ ...match, subjectId: 602, previousSubjectId: 601 });
+      await expect(service.saveSeasonMatch({ ...match, subjectId: null, previousSubjectId: 601 })).rejects.toMatchObject({ statusCode: 409 });
+      expect((await service.getUpcomingSeason()).items.find(row => row.name === '第一部')?.id).toBe(602);
+      await service.saveSeasonMatch({ ...match, subjectId: null, previousSubjectId: 602 });
+      expect(getAnimeSubject).toHaveBeenCalledTimes(2);
+      expect((await service.getUpcomingSeason()).items.find(row => row.name === '第一部')).toMatchObject({ id: null, action: null });
+      await expect(service.addUpcomingToWishlist(602)).rejects.toMatchObject({ statusCode: 404 });
+      expect(await repo.getSubject(601)).toMatchObject({ collectionType: 3 });
+    });
+
+    it('keeps manual selections when the index catches up and restores automatic matching when cleared', async () => {
+      const { service, input, catalog } = fixture();
+      const first = await input('第一部', 601);
+      const second = await input('第二部', 603);
+      await service.saveSeasonMatch(first);
+      catalog.previews.shift();
+      catalog.entries.set(603, upcomingCandidate(603, { nameCn: '第一部' }));
+      expect((await service.getUpcomingSeason()).items.find(row => row.nameCn === '第一部')).toMatchObject({
+        id: 601, matchKey: first.matchKey, manualMatch: true
+      });
+      await expect(service.saveSeasonMatch(second)).rejects.toMatchObject({ statusCode: 409 });
+      await service.saveSeasonMatch({ ...first, subjectId: null, previousSubjectId: 601 });
+      const restored = (await service.getUpcomingSeason()).items.find(row => row.nameCn === '第一部');
+      expect(restored?.id).toBe(603);
+      expect(restored?.matchKey).toBeUndefined();
+      await expect(service.saveSeasonMatch(first)).rejects.toMatchObject({ statusCode: 409 });
+    });
+
+    it('keeps archived previews read-only and blocks scheduling previously watched manually matched anime', async () => {
+      const { input, catalog, repo, bgm, restart } = fixture();
+      const first = await input('第一部', 601);
+      const second = await input('第二部', 602);
+      catalog.previews[0].normalPremiereDate = '2026-10-01';
+      const data = [601, 602].map(subject_id => ({ subject_id, type: 2, ep_status: 12, subject: {
+        id: subject_id, name: subject_id === 601 ? '第一部' : '别名', date: '2026-10-01'
+      } }));
+      bgm.getAnimeCollections = async (_, type) => type === 2 ? { total: 2, data } : { total: 0, data: [] };
+      const after = restart();
+      await expect(after.saveSeasonMatch(first)).rejects.toMatchObject({ statusCode: 409 });
+      await expect(after.saveSeasonMatch({ ...first, subjectId: null, previousSubjectId: 601 })).rejects.toMatchObject({ statusCode: 409 });
+      await after.saveSeasonMatch(second);
+      expect((await after.getUpcomingSeason()).items.find(row => row.id === 602)).toMatchObject({
+        collectionType: 2, manualMatch: true, action: null, actionLabel: '已看过'
+      });
+      await expect(after.addUpcomingToWishlist(602)).rejects.toMatchObject({ statusCode: 409 });
+      expect(await repo.countPendingOperations()).toBe(0);
+      expect(await repo.getSetting('auto_watch_queue')).toBeNull();
+    });
+
+    it('fails closed for ambiguous source titles, stale data and a mismatched lookup id', async () => {
+      const { service, input, catalog, getAnimeSubject } = fixture();
+      const first = await input('第一部', 601);
+      catalog.previews.push({ ...catalog.previews[0], nameCn: '第一部！' });
+      await expect(service.saveSeasonMatch(first)).rejects.toMatchObject({ statusCode: 409 });
+      catalog.previews.pop();
+      catalog.stale = true;
+      await expect(service.saveSeasonMatch(first)).rejects.toMatchObject({ statusCode: 409 });
+      catalog.stale = false;
+      getAnimeSubject.mockResolvedValueOnce(await getAnimeSubject(999));
+      await expect(service.saveSeasonMatch(first)).rejects.toMatchObject({ statusCode: 409 });
+      expect((await service.getUpcomingSeason()).items.find(row => row.name === '第一部')?.id).toBeNull();
+    });
+
+    it('rejects missing, obsolete, duplicate and conflicting matches, including concurrent edits', async () => {
+      const { service, input, getAnimeSubject, catalog } = fixture();
+      const first = await input('第一部', 601);
+      const second = await input('第二部', 601);
+      await expect(service.saveSeasonMatch({ ...first, seasonKey: '2026Q3' })).rejects.toThrow();
+      await expect(service.saveSeasonMatch({ ...first, seasonKey: '2020Q3' })).rejects.toThrow();
+      await expect(service.saveSeasonMatch({ ...first, subjectId: 501 })).rejects.toMatchObject({ statusCode: 409 });
+      getAnimeSubject.mockRejectedValueOnce(Object.assign(new Error('不是动画'), { statusCode: 400 }));
+      await expect(service.saveSeasonMatch(first)).rejects.toMatchObject({ statusCode: 400 });
+      const changes = await Promise.allSettled([service.saveSeasonMatch(first), service.saveSeasonMatch(second)]);
+      expect(changes.filter(c => c.status === 'fulfilled')).toHaveLength(1);
+      expect((await service.getUpcomingSeason()).items.filter(row => row.id === 601)).toHaveLength(1);
+      catalog.previews.length = 0;
+      await expect(service.saveSeasonMatch({ ...first, subjectId: 602 })).rejects.toThrow();
+      await expect(service.addUpcomingToWishlist(601)).rejects.toMatchObject({ statusCode: 404 });
+    });
+  });
+
+  it('shares watched and dropped history across search and seasons without overriding pending changes', async () => {
+    const catalog = upcomingCatalog();
+    catalog.entries.set(503, upcomingCandidate(503));
+    const getAnimeCollections = vi.fn<BangumiClient['getAnimeCollections']>(async (_, type) => {
+      const ids = type === 2 ? [501, 503] : [502];
+      return { total: ids.length, data: ids.map(id => ({ subject_id: id, type, ep_status: 12, subject: { id, name: '同名作品' } })) };
+    });
+    const service = createDashboardService({
+      auth: authStatus(),
+      client: client({ getAnimeCollections, getUpcomingSeasonCatalog: async () => catalog, searchAnimeSubjects: async () => [] }),
+      repository: repository({ pendingSubjectIds: () => [503],
+        getSubject: async id => id === 503 ? subject({ id, collectionType: 3 }) : null,
+        getSetting: async key => key === 'auto_watch_queue' ? JSON.stringify([{ subjectId: 501, seasonKey: '2026Q4' }]) : null }),
+      clock: () => new Date('2026-12-27T10:00:00+08:00')
+    });
+    const [prev, current] = await Promise.all([service.getUpcomingSeason(-1), service.getUpcomingSeason(0), service.searchAnimeSubjects('同名')]);
+    for (const page of [prev, current]) {
+      expect(page.items).toMatchObject([
+        { id: 501, collectionType: 2, actionLabel: '已看过', action: null, autoWatch: false },
+        { id: 502, collectionType: 5, actionLabel: '已抛弃', action: null },
+        { id: 503, collectionType: 3, actionLabel: '已在看', action: null }
+      ]);
+    }
+    expect(getAnimeCollections).toHaveBeenCalledTimes(2);
+  });
+
+  it('requires a unique matching premiere date and title for a read-only archived season preview', async () => {
+    const date = '2026-10-06';
+    const preview = (name: string, normalPremiereDate = date) => ({
+      name, nameCn: '', normalPremiereDate, seasonKey: '2026Q4', image: null, airTime: '', airWeekday: null, sourceType: ''
+    });
+    const previews = [preview('作品 A！'), preview('作品 A', '2026-10-07'), preview('作品 B'), preview('作品 C', '')];
+    const data = ['作品A', '作品 B', '作品 B', '作品 C'].map((name_cn, i) => ({
+      subject_id: 601 + i, type: 2, ep_status: 12, subject: { id: 601 + i, name: 'Anime ' + i, name_cn, date }
+    }));
+    const service = createDashboardService({
+      auth: authStatus(), repository: repository(), client: client({
+        getUpcomingSeasonCatalog: async () => ({ ...upcomingCatalog(), entries: new Map(), previews }),
+        getAnimeCollections: async (_, type) => type === 2 ? { total: data.length, data } : { total: 0, data: [] }
+      })
+    });
+    const page = await service.getUpcomingSeason(0);
+    expect(page.items.find(row => row.name === '作品 A！')).toMatchObject({
+      id: 601, collectionType: 2, actionLabel: '已看过', action: null, url: 'https://bgm.tv/subject/601'
+    });
+    expect(page.items.filter(item => item.id === null)).toHaveLength(3);
+  });
+
+  it('does not offer to add an unknown title while season history is offline and recovers on retry', async () => {
+    const getAnimeCollections = vi.fn<BangumiClient['getAnimeCollections']>(async () => ({ total: 0, data: [] }));
+    getAnimeCollections.mockRejectedValueOnce(new Error('offline'));
+    const service = createDashboardService({ auth: authStatus(),
+      client: client({ getAnimeCollections, getUpcomingSeasonCatalog: async () => upcomingCatalog() }),
+      repository: repository({ getSubject: async id => id === 502 ? subject({ id, collectionType: 2 }) : null }) });
+    expect((await service.getUpcomingSeason(-1)).items).toMatchObject([
+      { action: null, actionLabel: '收藏状态暂不可用' }, { action: null, actionLabel: '已看过' }
+    ]);
+    expect((await service.getUpcomingSeason(-1)).items[0].action).toBe('add');
+  });
+
+  it('returns confirmed new titles with their actions for the next Yuc quarter', async () => {
     const getUpcomingSeasonCatalog = vi.fn(async () => upcomingCatalog());
     const service = createDashboardService({
       auth: authStatus(),
@@ -330,7 +820,7 @@ describe('dashboard service', () => {
       getSubject: vi.fn(async () => savedSubject),
       upsertSubject: vi.fn(async (input) => { savedSubject = subject(input); }),
       listSubjectsByMode: vi.fn(async (mode, types) =>
-        savedSubject?.plannerMode === mode && types.includes(savedSubject.collectionType)
+        savedSubject && savedSubject.plannerMode === mode && types.includes(savedSubject.collectionType)
           ? [dashboardSubject(savedSubject)]
           : [])
     });
@@ -463,15 +953,15 @@ describe('dashboard service', () => {
   });
 
   it('keeps backlog, wishlist, held, and completed titles out of the seasonal dashboard', async () => {
-    const seasonal = dashboardSubject({ id: 1, plannerMode: 'seasonal', collectionType: 3 });
     const seasonalEpisode = episode({ id: 11, subjectId: 1, airdate: '2026-07-19' });
-    const backlogEpisode = episode({ id: 21, subjectId: 2, airdate: '2026-07-19' });
+    const seasonal = dashboardSubject({ id: 1, plannerMode: 'seasonal', collectionType: 3, unwatchedMainEpisodes: [seasonalEpisode] });
     const listSubjectsByMode = vi.fn(async () => [seasonal]);
+    const listEpisodes = vi.fn();
     const service = createDashboardService({
       auth: authStatus(),
       client: client(),
       repository: repository({
-        listEpisodes: vi.fn(async () => [seasonalEpisode, backlogEpisode]),
+        listEpisodes,
         listSubjectsByMode
       }),
       clock: fixedClock
@@ -484,10 +974,33 @@ describe('dashboard service', () => {
     expect(dashboard.subjects[0]).not.toHaveProperty('mainEpisodes');
     expect(dashboard.subjects[0]).not.toHaveProperty('unwatchedMainEpisodes');
     expect(listSubjectsByMode).toHaveBeenCalledWith('seasonal', [3]);
+    expect(listEpisodes).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('hides fully watched seasonal titles without changing their collection (known total: %s)', async (totalEpisodesKnown) => {
+    const db = repository();
+    const service = createDashboardService({ auth: authStatus(), client: client(), repository: db, clock: fixedClock });
+    const title = subject({ plannerMode: 'seasonal', totalEpisodesKnown, epStatus: 2 });
+    const watched = [episode({ collectionType: 2 }), episode({ id: 12, ep: 2, sort: 2, collectionType: 2 })];
+    await db.upsertSubject(title);
+    await db.replaceSubjectEpisodes(1, watched);
+
+    expect((await service.getDashboard()).subjects).toEqual([]);
+    expect(await db.getSubject(1)).toMatchObject({ collectionType: 3, epStatus: 2, completedAt: null });
+
+    await db.markEpisodeUnwatched(11);
+    expect((await service.getDashboard()).subjects).toMatchObject([{ id: 1, nextEpisode: { id: 11 } }]);
+    await db.markEpisodeWatched(11);
+    expect((await service.getDashboard()).subjects).toEqual([]);
+
+    await db.upsertSubject({ ...title, eps: 3 });
+    expect((await service.getDashboard()).subjects).toMatchObject([{ id: 1, nextEpisode: null }]);
+    await db.replaceSubjectEpisodes(1, [...watched, episode({ id: 13, ep: 3, sort: 3 })]);
+    expect((await service.getDashboard()).subjects).toMatchObject([{ id: 1, nextEpisode: { id: 13 } }]);
   });
 
   it('deduplicates concurrent manual sync requests', async () => {
-    let releaseSync: (() => void) | null = null;
+    let releaseSync!: () => void;
     let resolveSyncStarted: (() => void) | null = null;
     const syncStarted = new Promise<void>((resolve) => {
       resolveSyncStarted = resolve;
@@ -510,7 +1023,7 @@ describe('dashboard service', () => {
     const first = service.syncNow();
     const second = service.syncNow();
     await syncStarted;
-    releaseSync?.();
+    releaseSync();
 
     await expect(Promise.all([first, second])).resolves.toEqual([
       { subjectsSynced: 0, episodesSynced: 0, mode: 'incremental', changedSubjectIds: [], durationMs: expect.any(Number) },
@@ -574,14 +1087,14 @@ describe('dashboard service', () => {
     });
 
     await expect(service.syncNow()).rejects.toMatchObject({
-      message: 'Bangumi 同步暂时失败，请稍后再试',
+      message: '无法连接 Bangumi，请检查网络后重试',
       statusCode: 502,
       expose: true
     });
-    expect(setSetting).toHaveBeenCalledWith('last_error', 'Bangumi 同步暂时失败，请稍后再试');
+    expect(setSetting).toHaveBeenCalledWith('last_error', '无法连接 Bangumi，请检查网络后重试');
     expect(service.getSyncStatus()).toMatchObject({
       state: 'error',
-      error: 'Bangumi 同步暂时失败，请稍后再试'
+      error: '无法连接 Bangumi，请检查网络后重试'
     });
   });
 
@@ -629,28 +1142,7 @@ describe('dashboard service', () => {
         setSubjectCollectionType,
         getAnimeCollections,
         getSubjectEpisodes: vi.fn(async () => ({ total: 0, data: [] })),
-        getBroadcastCatalog: vi.fn(async () => ({
-          schedules: new Map(),
-          seasonWindow: {
-            currentSeasonKey: '2026Q3',
-            previousSeasonKey: '2026Q2',
-            anchorDate: '2026-07-01',
-            overlapThrough: '2026-07-14',
-            authoritative: true,
-            activeSubjectIds: new Set(isActive ? [1] : []),
-            entries: new Map([[
-              isActive ? 1 : 999,
-              {
-                subjectId: isActive ? 1 : 999,
-                seasonKey: '2026Q3',
-                seasonKind: 'new',
-                normalPremiereDate: '2026-07-01',
-                airTime: '20:00',
-                dayOffset: 0
-              }
-            ]])
-          }
-        }))
+        getBroadcastCatalog: vi.fn(async () => seasonCatalog('2026Q3', isActive ? 1 : 999))
       }),
       repository: repository({ upsertSubject, getSubject: vi.fn(async () => subject({ collectionType: 1, plannerMode: null })) }),
       clock: () => new Date('2026-07-19T04:00:00.000Z')
@@ -662,6 +1154,22 @@ describe('dashboard service', () => {
     expect(setSubjectCollectionType).toHaveBeenCalledWith(1, 3);
     expect(setSubjectCollectionType.mock.invocationCallOrder[0]).toBeLessThan(getAnimeCollections.mock.invocationCallOrder[0]);
     expect(upsertSubject).toHaveBeenCalledWith(expect.objectContaining({ id: 1, collectionType: 3, plannerMode }));
+  });
+
+  it('offers tracking for a reserved early premiere in wishlist and search before the next sync', async () => {
+    const db = repository();
+    const title = subject({ collectionType: 1, plannerMode: null, airDate: '2026-12-27' });
+    await db.upsertSubject(title);
+    await db.upsertSubject({ ...title, id: 2 });
+    await db.setSetting('auto_watch_queue', JSON.stringify([{ subjectId: 1, seasonKey: '2027Q1' }]));
+    const service = createDashboardService({
+      auth: authStatus(), repository: db, clock: () => new Date('2026-12-27T17:00:00+08:00'),
+      client: client({ searchAnimeSubjects: async () => [{ ...title, airDate: '2026-12-27' }] })
+    });
+    const { items } = await service.getWishlist('', null);
+    expect(items.find(row => row.id === 1)).toMatchObject({ isUpcoming: false, isCurrentSeason: true });
+    expect(items.find(row => row.id === 2)).toMatchObject({ isCurrentSeason: false });
+    expect(await service.searchAnimeSubjects('测试')).toMatchObject([{ watchAction: 'start', watchActionLabel: '开始追番' }]);
   });
 
   it('keeps an upcoming wishlist title in wishlist when start is requested', async () => {
@@ -1091,9 +1599,7 @@ describe('dashboard service', () => {
         listBacklogTasks: vi.fn(async () => [todayTask, futureTask]),
         listSubjectsByMode: vi.fn(async (mode, types) => {
           if (mode === 'seasonal') return [seasonal];
-          if (types[0] === 3) return [active];
-          if (types[0] === 4) return [held];
-          return [completed];
+          return [active, held, completed].filter((item) => types.includes(item.collectionType));
         }),
         listWishlist
       }),
@@ -1136,25 +1642,7 @@ function client(overrides: Partial<BangumiClient> = {}): BangumiClient {
     getCalendar: vi.fn(async () => []),
     getAnimeCollections: vi.fn(async () => ({ total: 0, data: [] })),
     getSubjectEpisodes: vi.fn(async () => ({ total: 0, data: [] })),
-    getBroadcastCatalog: vi.fn(async () => ({
-      schedules: new Map(),
-      seasonWindow: {
-        currentSeasonKey: '2026Q3',
-        previousSeasonKey: '2026Q2',
-        anchorDate: '2026-07-01',
-        overlapThrough: '2026-07-14',
-        authoritative: true,
-        activeSubjectIds: new Set([999]),
-        entries: new Map([[999, {
-          subjectId: 999,
-          seasonKey: '2026Q3',
-          seasonKind: 'new',
-          normalPremiereDate: '2026-07-01',
-          airTime: '20:00',
-          dayOffset: 0
-        }]])
-      }
-    })),
+    getBroadcastCatalog: vi.fn(async () => seasonCatalog('2026Q3')),
     markEpisodesWatched: vi.fn(),
     markEpisodesUnwatched: vi.fn(),
     setSubjectCollectionType: vi.fn(),
@@ -1191,8 +1679,7 @@ function upcomingCandidate(id: number, overrides: Record<string, unknown> = {}) 
   };
 }
 
-function seasonCatalog(seasonKey: '2026Q3' | '2026Q4') {
-  const subjectId = seasonKey === '2026Q4' ? 501 : 999;
+function seasonCatalog(seasonKey: '2026Q3' | '2026Q4', subjectId = seasonKey === '2026Q4' ? 501 : 999) {
   return {
     schedules: new Map(),
     seasonWindow: {
@@ -1214,46 +1701,16 @@ function seasonCatalog(seasonKey: '2026Q3' | '2026Q4') {
   };
 }
 
-function repository(overrides: Partial<Repository> = {}): Repository {
+function repository(overrides: Partial<Repository> = {}) {
+  const db = createRepository(':memory:');
+  onTestFinished(() => db.close());
+  // Exercise the direct-write path here. Queue integration tests use the full repository.
   return {
-    listCollectionSnapshots: vi.fn(async () => []),
-    upsertCollectionSnapshot: vi.fn(async () => undefined),
-    deleteCollectionSnapshot: vi.fn(async () => undefined),
-    deleteSubject: vi.fn(async () => undefined),
-    close: vi.fn(),
-    getSetting: vi.fn(async () => null),
-    setSetting: vi.fn(async () => undefined),
-    upsertSubject: vi.fn(async () => undefined),
-    replaceSubjectEpisodes: vi.fn(async () => undefined),
-    listEpisodes: vi.fn(async () => []),
-    listSubjectProgressEpisodes: vi.fn(async () => []),
-    listSubjects: vi.fn(async () => []),
-    getSubject: vi.fn(async () => null),
-    listSubjectsByCollection: vi.fn(async () => []),
-    listSubjectsByMode: vi.fn(async () => []),
-    setSubjectState: vi.fn(async () => undefined),
-    setSubjectLastWatchedAt: vi.fn(async () => undefined),
-    recordSubjectWatchedAt: vi.fn(async () => undefined),
-    listWishlist: vi.fn(async () => ({ items: [], years: [] })),
-    listBroadcastOverrides: vi.fn(async () => []),
-    saveBroadcastOverride: vi.fn(async () => undefined),
-    deleteBroadcastOverride: vi.fn(async () => undefined),
-    listBacklogTasks: vi.fn(async () => []),
-    replaceBacklogTasks: vi.fn(async () => undefined),
-    deleteBacklogTask: vi.fn(async () => undefined),
-    lockBacklogDate: vi.fn(async () => undefined),
-    skipBacklogDate: vi.fn(async () => undefined),
-    clearBacklogDateOverrides: vi.fn(async () => undefined),
-    excludeEpisodeOnDate: vi.fn(async () => undefined),
-    listSkippedBacklogDates: vi.fn(async () => []),
-    listBacklogExclusions: vi.fn(async () => []),
-    prunePlannerState: vi.fn(async () => undefined),
-    getEpisode: vi.fn(async () => null),
-    markEpisodeWatched: vi.fn(async () => undefined),
-    markEpisodeUnwatched: vi.fn(async () => undefined),
-    dismissEpisode: vi.fn(async () => undefined),
-    getLastNotificationDate: vi.fn(async () => null),
-    setLastNotificationDate: vi.fn(async () => undefined),
+    ...db,
+    enqueueOperation: undefined,
+    replaceBacklogTasks: vi.fn(),
+    deleteBacklogTask: vi.fn(),
+    skipBacklogDate: vi.fn(),
     ...overrides
   };
 }

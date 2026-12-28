@@ -18,6 +18,251 @@ function yucSeason(title: string, subjectTitle: string, cover: string, premiere:
 }
 
 describe('Bangumi client', () => {
+  it('gives slow collection pages more time without extending the deadline for progress writes', async () => {
+    const deadlines = vi.spyOn(AbortSignal, 'timeout');
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ total: 0, data: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test' });
+    await client.getAnimeCollections('test', 3, 50, 0);
+    await client.markEpisodesWatched(42, [3]);
+    expect(deadlines.mock.calls).toEqual([[60_000], [15_000]]);
+  });
+
+  it('does not add attempts or change progress writes on a transport timeout', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new DOMException('deadline', 'TimeoutError'));
+    const client = createBangumiClient({ fetch: fetcher, userAgent: 'test', getAccessToken: async () => 'token', retryDelayMs: 0 });
+    await expect(client.markEpisodesWatched(42, [3])).rejects.toMatchObject({ kind: 'timeout' });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    for (const [, init] of fetcher.mock.calls) {
+      expect(init).toMatchObject({ method: 'PATCH', body: JSON.stringify({ episode_id: [3], type: 2 }) });
+    }
+  });
+
+  it('releases a transient error response before the next attempt', async () => {
+    let cancelled = false;
+    const body = new ReadableStream({ cancel() { cancelled = true; } });
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(body, { status: 503 }))
+      .mockImplementationOnce(async () => {
+        expect(cancelled).toBe(true);
+        return Response.json({ id: 1 });
+      });
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test', retryDelayMs: 0 });
+    await expect(client.getMe()).resolves.toMatchObject({ id: 1 });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not expose an HTTP error body or let cancellation errors mask the status', async () => {
+    const cancel = vi.fn(async () => { throw new Error('cancel failed'); });
+    const response = new Response(new ReadableStream({ cancel }), { status: 403 });
+    const text = vi.spyOn(response, 'text').mockResolvedValue('private bearer credential in upstream error body');
+    const fetcher = vi.fn(async () => response);
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test', maxRetries: 0 });
+    await expect(client.getMe()).rejects.toMatchObject({ statusCode: 403, kind: 'http', message: 'Bangumi API 403' });
+    expect(text).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalled();
+  });
+
+  it.each(['read', 'write'])('classifies a stalled %s response body as a timeout even when fetch rejects with AbortError', async (operation) => {
+    const controller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+    const fetcher = vi.fn<typeof fetch>(async (_url, options) => new Response(new ReadableStream({
+      start(stream) {
+        options?.signal?.addEventListener('abort', () => stream.error(new DOMException('body aborted', 'AbortError')), { once: true });
+      }
+    })));
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test', maxRetries: 0 });
+    try {
+      const pending = operation === 'read' ? client.getMe() : client.markEpisodesWatched(123, [1]);
+      await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
+      controller.abort(new DOMException('deadline elapsed', 'TimeoutError'));
+      await expect(pending).rejects.toMatchObject({ statusCode: 504, kind: 'timeout' });
+    } finally { timeout.mockRestore(); }
+  });
+
+  it('reports invalid JSON separately from connection failure without exposing response content', async () => {
+    const fetcher = vi.fn(async () => new Response('<html>private session data</html>', { status: 200 }));
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test', maxRetries: 0 });
+    await expect(client.getMe()).rejects.toMatchObject({ statusCode: 502, kind: 'invalid-response', message: 'Bangumi returned invalid JSON response' });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('preserves a safe network code for persistent operation diagnostics', async () => {
+    const fetcher = vi.fn(async () => { throw new TypeError('fetch failed', { cause: Object.assign(new Error('DNS details'), { code: 'ENOTFOUND' }) }); });
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test', maxRetries: 0 });
+    await expect(client.getMe()).rejects.toMatchObject({ kind: 'network', diagnosticCode: 'ENOTFOUND', message: 'Bangumi API request failed (ENOTFOUND)' });
+  });
+
+  it('keeps a renewal failure classified as authentication rather than a generic network error', async () => {
+    const fetcher = vi.fn(async () => new Response('', { status: 401 }));
+    const getAccessToken = vi.fn().mockResolvedValueOnce('rejected-token').mockRejectedValue(Object.assign(new Error('系统钥匙串暂时无法访问，请解锁后重试'), { statusCode: 503, expose: true }));
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken, onUnauthorized: async () => undefined, userAgent: 'test' });
+    await expect(client.getMe()).rejects.toMatchObject({ statusCode: 503, kind: 'authentication', message: '系统钥匙串暂时无法访问，请解锁后重试' });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('does not retry an explicitly aborted request that did not reach its timeout', async () => {
+    const abort = new DOMException('caller cancelled', 'AbortError');
+    const fetcher = vi.fn(async () => { throw abort; });
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test', retryDelayMs: 0 });
+    await expect(client.getMe()).rejects.toBe(abort);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('does not relabel a renewed request transport failure as an authentication failure', async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response('', { status: 401 }))
+      .mockRejectedValueOnce(new TypeError('fetch failed', { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) }));
+    const getAccessToken = vi.fn().mockResolvedValueOnce('old-token').mockResolvedValueOnce('new-token');
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken, onUnauthorized: async () => undefined, userAgent: 'test', maxRetries: 0 });
+    await expect(client.getMe()).rejects.toMatchObject({ kind: 'network', diagnosticCode: 'ECONNRESET' });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries an unavailable broadcast catalog immediately instead of caching the failure for an hour', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-18T12:00:00+08:00'));
+    let unavailable = true;
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('unpkg.com')) return Response.json({ items: [{ title: '今期作品', titleTranslate: { 'zh-Hans': ['本季作品'] }, begin: '2026-07-04T12:00:00Z', sites: [{ site: 'bangumi', id: '101' }] }] });
+      if (url === 'https://yuc.wiki/202607/' && !unavailable) return new Response(yucSeason('本季作品', '今期作品', 'current.jpg', '7/4周六晚间'));
+      return new Response('', { status: 404 });
+    });
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test' });
+    expect((await client.getBroadcastCatalog!()).seasonWindow.authoritative).toBe(false);
+    unavailable = false;
+    expect((await client.getBroadcastCatalog!()).seasonWindow.authoritative).toBe(true);
+    const callsAfterRecovery = fetcher.mock.calls.length;
+    await client.getBroadcastCatalog!();
+    expect(fetcher).toHaveBeenCalledTimes(callsAfterRecovery);
+    vi.setSystemTime(new Date(Date.now() + 60 * 60_000 + 1));
+    unavailable = true;
+    expect((await client.getBroadcastCatalog!()).seasonWindow.authoritative).toBe(false);
+    unavailable = false;
+    expect((await client.getBroadcastCatalog!()).seasonWindow.authoritative).toBe(true);
+  });
+
+  it('bridges a source handoff only with a snapshot from the very same quarter', async () => {
+    vi.useFakeTimers();
+    try {
+      let title = '旧预告';
+      const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes('unpkg.com')) return Response.json({ items: [] });
+        if (String(input).includes('/202701/') && title) return new Response(`<div style="float:left"><img data-src="a.jpg"></div><div><table><tr><td><p class="title_cn_r1">${title}</p></td></tr></table></div>`);
+        return new Response('');
+      });
+      const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test' });
+      expect((await client.getUpcomingSeasonCatalog!('2027Q1')).previews?.[0].nameCn).toBe('旧预告');
+      title = '';
+      vi.advanceTimersByTime(3_600_001);
+      const retained = await client.getUpcomingSeasonCatalog!('2027Q1');
+      expect(retained.stale).toBe(true);
+      expect(retained.previews?.[0].nameCn).toBe('旧预告');
+      expect((await client.getUpcomingSeasonCatalog!('2027Q2')).previews).toHaveLength(0);
+      title = '正式表';
+      expect((await client.getUpcomingSeasonCatalog!('2027Q1')).previews?.[0].nameCn).toBe('正式表');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('returns Yuc previews before a slow shared index and fills the ID once it arrives', async () => {
+    let release!: (response: Response) => void;
+    const download = new Promise<Response>((resolve) => { release = resolve; });
+    const getAccessToken = vi.fn(async () => 'unused');
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('unpkg.com')) return download;
+      if (String(input).includes('/202701/')) return new Response('<div style="float:left"><img data-src="a.jpg"></div><div><table><tr><td><p class="title_cn_r1">新作</p></td></tr></table></div>');
+      return new Response('');
+    });
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken, userAgent: 'test' });
+    const first = await client.getUpcomingSeasonCatalog!('2027Q1');
+    expect(first.matching).toBe(true);
+    expect(first.previews?.[0].nameCn).toBe('新作');
+    release(Response.json({ items: [{ title: '新作', begin: '2027-01-05T12:00:00Z', sites: [{ site: 'bangumi', id: '42' }] }] }));
+    await vi.waitFor(async () => expect((await client.getUpcomingSeasonCatalog!('2027Q1')).entries.has(42)).toBe(true));
+    expect(fetcher.mock.calls.filter(([url]) => String(url).includes('unpkg.com'))).toHaveLength(1);
+    expect(getAccessToken).not.toHaveBeenCalled();
+  });
+
+  it('never pins an empty season when both pages load before the announcements arrive', async () => {
+    let ready = false;
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('unpkg.com')) return Response.json({ items: [] });
+      if (String(input).includes('/202701/') && ready) return new Response('<div style="float:left"><img data-src="a.jpg"></div><div><table><tr><td><p class="title_cn_r1">新作</p></td></tr></table></div>');
+      return new Response('');
+    });
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test' });
+    await client.getUpcomingSeasonCatalog!('2027Q1');
+    ready = true;
+    expect((await client.getUpcomingSeasonCatalog!('2027Q1')).previews).toHaveLength(1);
+  });
+
+  it('retries an unavailable upcoming catalog instead of caching it for six hours', async () => {
+    let unavailable = true;
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('unpkg.com')) return Response.json({ items: [{ title: 'Upcoming One', titleTranslate: { 'zh-Hans': ['新番一'] }, begin: '2026-10-03T12:00:00Z', sites: [{ site: 'bangumi', id: '501' }] }] });
+      if (url === 'https://yuc.wiki/new/' && !unavailable) return new Response('<div style="float:left"><div class="future_div"><p class="future_type_a">原创</p><p class="future_date">2026秋</p><img data-src="501.jpg"></div><div><table class="future_table"><tr><td class="future_title_">新番一</td></tr></table></div></div>');
+      return new Response('', { status: 404 });
+    });
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test' });
+    expect((await client.getUpcomingSeasonCatalog!('2026Q4')).available).toBe(false);
+    unavailable = false;
+    expect((await client.getUpcomingSeasonCatalog!('2026Q4')).entries.has(501)).toBe(true);
+    const count = fetcher.mock.calls.length;
+    await client.getUpcomingSeasonCatalog!('2026Q4');
+    expect(fetcher).toHaveBeenCalledTimes(count);
+  });
+
+  it('bounds a stalled API request without clearing the login', async () => {
+    const controller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+    const onUnauthorized = vi.fn(async () => undefined);
+    const fetcher = vi.fn((_url: RequestInfo | URL, options?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true });
+    }));
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'valid-token', onUnauthorized, userAgent: 'test', maxRetries: 0, requestTimeoutMs: 2500 });
+    try {
+      const pending = client.getMe();
+      await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
+      controller.abort(new DOMException('timeout', 'TimeoutError'));
+      await expect(pending).rejects.toMatchObject({ statusCode: 504 });
+      expect(timeout).toHaveBeenCalledWith(2500);
+      expect(onUnauthorized).not.toHaveBeenCalled();
+    } finally { timeout.mockRestore(); }
+  });
+
+  it('renews a rejected OAuth token and retries the same request once, even with no transport retries', async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response('', { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ id: 1, username: 'test', nickname: '' }));
+    const getAccessToken = vi.fn().mockResolvedValueOnce('old-access').mockResolvedValueOnce('renewed-access');
+    const onUnauthorized = vi.fn(async () => undefined);
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken, onUnauthorized, userAgent: 'test', maxRetries: 0 });
+    await expect(client.getMe()).resolves.toMatchObject({ id: 1 });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls.map((call) => call[1].headers.Authorization)).toEqual(['Bearer old-access', 'Bearer renewed-access']);
+    expect(onUnauthorized).toHaveBeenCalledExactlyOnceWith('old-access');
+  });
+
+  it('does not loop when the renewed credential is also rejected', async () => {
+    const fetcher = vi.fn(async () => new Response('', { status: 401 }));
+    const getAccessToken = vi.fn().mockResolvedValueOnce('old-access').mockResolvedValue('new-access');
+    const onUnauthorized = vi.fn(async () => undefined);
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken, onUnauthorized, userAgent: 'test' });
+    await expect(client.getMe()).rejects.toMatchObject({ statusCode: 401 });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(onUnauthorized).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry expired personal credentials or turn refresh outages into repeated rejected requests', async () => {
+    for (const statusCode of [401, 503]) {
+      const fetcher = vi.fn(async () => new Response('', { status: 401 }));
+      const getAccessToken = vi.fn().mockResolvedValueOnce('old-access').mockRejectedValue(Object.assign(new Error('safe auth error'), { statusCode, expose: true }));
+      const client = createBangumiClient({ fetch: fetcher, getAccessToken, onUnauthorized: async () => undefined, userAgent: 'test' });
+      await expect(client.getMe()).rejects.toMatchObject({ statusCode });
+      expect(fetcher).toHaveBeenCalledOnce();
+    }
+  });
+
   it('invalidates the rejected authenticated token without retrying a 401', async () => {
     const fetcher = vi.fn(async () => new Response('Unauthorized', { status: 401 }));
     const onUnauthorized = vi.fn(async () => undefined);
@@ -42,6 +287,45 @@ describe('Bangumi client', () => {
     });
     await expect(client.addSubjectToWishlist(123)).resolves.toBeUndefined();
     await expect(client.markEpisodesWatched(123, [1])).resolves.toBeUndefined();
+  });
+
+  it.each([200, 201, 204, 205])('accepts an empty HTTP %i write acknowledgement without resubmitting', async (status) => {
+    const fetcher = vi.fn(async () => new Response(status === 200 ? '' : null, { status }));
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test', retryDelayMs: 0 });
+    await expect(client.addSubjectToWatching(123)).resolves.toBeUndefined();
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it.each(['<html>gateway error</html>', '{"truncated":'])('rejects malformed write responses without retrying: %s', async (body) => {
+    const fetcher = vi.fn(async () => new Response(body));
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test', writeMaxRetries: 0, retryDelayMs: 0 });
+    await expect(client.markEpisodesWatched(123, [1])).rejects.toMatchObject({ kind: 'invalid-response' });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('leaves retries to the write queue while keeping read and search retries', async () => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockRejectedValueOnce(new DOMException('deadline', 'TimeoutError'))
+      .mockResolvedValueOnce(new Response(''))
+      .mockResolvedValueOnce(Response.json({ id: 1 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ data: [] }));
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken: async () => 'token', userAgent: 'test', writeMaxRetries: 0, retryDelayMs: 0 });
+    await expect(client.markEpisodesWatched(123, [1])).rejects.toMatchObject({ statusCode: 503 });
+    await expect(client.addSubjectToWatching(123)).rejects.toMatchObject({ kind: 'timeout' });
+    await expect(client.getMe()).resolves.toMatchObject({ id: 1 });
+    await expect(client.searchAnimeSubjects('test')).resolves.toEqual([]);
+    expect(fetcher).toHaveBeenCalledTimes(6);
+  });
+
+  it('still renews a rejected token once with write retries disabled', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const getAccessToken = vi.fn().mockResolvedValueOnce('old').mockResolvedValueOnce('new');
+    const client = createBangumiClient({ fetch: fetcher, getAccessToken, onUnauthorized: vi.fn(), userAgent: 'test', writeMaxRetries: 0 });
+    await expect(client.setSubjectCollectionType(123, 3)).resolves.toBeUndefined();
+    expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get('Authorization'))).toEqual(['Bearer old', 'Bearer new']);
   });
 
   it('normalizes Bangumi null data for an empty episode collection', async () => {
@@ -70,33 +354,20 @@ describe('Bangumi client', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-07-17T12:00:00+08:00'));
     const getAccessToken = vi.fn(async () => 'token-1');
-    const fetch = vi.fn(async (url: string) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
       if (url === 'https://unpkg.com/bangumi-data@0.3/dist/data.json') {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            items: [
-              { title: '今期作品', titleTranslate: { 'zh-Hans': ['本季作品'] }, begin: '2026-07-04T12:00:00.000Z', sites: [{ site: 'bangumi', id: '101' }] },
-              { title: '前期作品', titleTranslate: { 'zh-Hans': ['上季作品'] }, begin: '2026-04-04T12:00:00.000Z', sites: [{ site: 'bangumi', id: '202' }] }
-            ]
-          })
-        };
+        return Response.json({
+          items: [
+            { title: '今期作品', titleTranslate: { 'zh-Hans': ['本季作品'] }, begin: '2026-07-04T12:00:00.000Z', sites: [{ site: 'bangumi', id: '101' }] },
+            { title: '前期作品', titleTranslate: { 'zh-Hans': ['上季作品'] }, begin: '2026-04-04T12:00:00.000Z', sites: [{ site: 'bangumi', id: '202' }] }
+          ]
+        });
       }
-      if (url === 'https://bgm.tv/index/99544') {
-        return { ok: true, status: 200, text: async () => '' };
-      }
-      if (url === 'http://yuc.wiki/202610/') {
-        return { ok: false, status: 404, text: async () => '' };
-      }
-      const current = url === 'http://yuc.wiki/202607/';
-      return {
-        ok: true,
-        status: 200,
-        text: async () => current
-          ? yucSeason('本季作品', '今期作品', 'current.jpg', '7/4周六晚间')
-          : yucSeason('上季作品', '前期作品', 'previous.jpg', '4/4周六晚间')
-      };
+      if (url === 'https://bgm.tv/index/99544') return new Response('');
+      if (url === 'https://yuc.wiki/202610/') return new Response(null, { status: 404 });
+      return new Response(url === 'https://yuc.wiki/202607/'
+        ? yucSeason('本季作品', '今期作品', 'current.jpg', '7/4周六晚间')
+        : yucSeason('上季作品', '前期作品', 'previous.jpg', '4/4周六晚间'));
     });
     const client = createBangumiClient({
       fetch,
@@ -117,8 +388,8 @@ describe('Bangumi client', () => {
     expect(catalog.schedules.get(101)).toMatchObject({ airDate: '2026-07-04', airTime: '21:00' });
     expect(catalog.schedules.get(202)).toMatchObject({ airDate: '2026-04-04', airTime: '21:00' });
     expect(fetch.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([
-      'http://yuc.wiki/202607/',
-      'http://yuc.wiki/202604/'
+      'https://yuc.wiki/202607/',
+      'https://yuc.wiki/202604/'
     ]));
     for (const [, init] of fetch.mock.calls) {
       expect(init).toEqual(expect.objectContaining({
@@ -132,7 +403,7 @@ describe('Bangumi client', () => {
   });
 
   it('loads one collection detail and treats a missing collection as removed', async () => {
-    const fetch = vi.fn(async (url: string) => url.endsWith('/456')
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => String(url).endsWith('/456')
       ? Response.json({
           subject_id: 456,
           type: 5,
@@ -156,10 +427,17 @@ describe('Bangumi client', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-07-09T12:00:00+08:00'));
     const getAccessToken = vi.fn(async () => 'token-1');
-    const fetch = vi.fn(async (url: string) => ({
-      ok: true,
-      status: 200,
-      json: async () => url === 'https://api.bgm.tv/calendar' ? [
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+      if (url !== 'https://api.bgm.tv/calendar') return Response.json({
+        items: [
+          {
+            begin: '2026-07-09T14:30:00.000Z',
+            broadcast: 'R/2026-07-09T14:30:00.000Z/P7D',
+            sites: [{ site: 'bangumi', id: '456' }]
+          }
+        ]
+      });
+      return Response.json([
         {
           weekday: { en: 'Thu', cn: '星期四', ja: '木耀日', id: 4 },
           items: [
@@ -178,16 +456,8 @@ describe('Bangumi client', () => {
             }
           ]
         }
-      ] : {
-        items: [
-          {
-            begin: '2026-07-09T14:30:00.000Z',
-            broadcast: 'R/2026-07-09T14:30:00.000Z/P7D',
-            sites: [{ site: 'bangumi', id: '456' }]
-          }
-        ]
-      }
-    }));
+      ]);
+    });
     const client = createBangumiClient({
       fetch,
       getAccessToken,
@@ -229,23 +499,17 @@ describe('Bangumi client', () => {
   it('moves 30-hour index broadcasts to their Shanghai calendar day', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-07-18T12:00:00+08:00'));
-    const fetch = vi.fn(async (url: string) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
       if (url === 'https://bgm.tv/index/99544') {
-        return {
-          ok: true,
-          status: 200,
-          text: async () => `
+        return new Response(`
             <li id="item_501963"><div class="text">2026年7月12日星期日24:00 第3话以后</div></li>
             <li id="item_587109"><div class="text">2026年7月11日星期六26:00</div></li>
             <li id="item_602733"><div class="text">2026年7月4日星期六26:38</div></li>
             <li id="item_552533"><div class="text">2026年7月4日星期六23:30</div></li>
-          `
-        };
+          `);
       }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => url === 'https://api.bgm.tv/calendar' ? [
+      if (url !== 'https://api.bgm.tv/calendar') return Response.json({ items: [] });
+      return Response.json([
         {
           weekday: { en: 'Sun', cn: '星期日', ja: '日耀日', id: 7 },
           items: [
@@ -300,8 +564,7 @@ describe('Bangumi client', () => {
           weekday: { en: 'Mon', cn: '星期一', ja: '月耀日', id: 1 },
           items: []
         }
-      ] : { items: [] }
-      };
+      ]);
     });
     const client = createBangumiClient({
       fetch,
@@ -339,18 +602,14 @@ describe('Bangumi client', () => {
   });
 
   it.each([1, 3, 4] as const)('loads anime collection type %s with pagination', async (type) => {
-    const fetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        total: 1,
-        data: [{
-          subject_id: 456,
-          type,
-          ep_status: 0,
-          subject: { id: 456, name: 'Test Anime', date: '2026-07-01' }
-        }]
-      })
+    const fetch = vi.fn(async () => Response.json({
+      total: 1,
+      data: [{
+        subject_id: 456,
+        type,
+        ep_status: 0,
+        subject: { id: 456, name: 'Test Anime', date: '2026-07-01' }
+      }]
     }));
     const client = createBangumiClient({
       fetch,
@@ -368,7 +627,7 @@ describe('Bangumi client', () => {
   });
 
   it.each([2, 3, 4, 5] as const)('writes collection type %s with PATCH', async (type) => {
-    const fetch = vi.fn(async () => ({ ok: true, status: 204, text: async () => '' }));
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
     const client = createBangumiClient({
       fetch,
       getAccessToken: async () => 'token',
@@ -384,7 +643,7 @@ describe('Bangumi client', () => {
   });
 
   it('sends the expected watched episode patch request', async () => {
-    const fetch = vi.fn(async () => ({ ok: true, status: 204, text: async () => '' }));
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
     const client = createBangumiClient({
       fetch,
       getAccessToken: async () => 'token-1',
@@ -408,7 +667,7 @@ describe('Bangumi client', () => {
   });
 
   it('sends the expected unwatched episode patch request', async () => {
-    const fetch = vi.fn(async () => ({ ok: true, status: 204, text: async () => '' }));
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
     const client = createBangumiClient({
       fetch,
       getAccessToken: async () => 'token-1',
@@ -432,14 +691,14 @@ describe('Bangumi client', () => {
   });
 
   it('adds an anime subject to the watching collection', async () => {
-    const fetch = vi.fn(async () => ({ ok: true, status: 204, text: async () => '' }));
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
     const client = createBangumiClient({
       fetch,
       getAccessToken: async () => 'token-1',
       userAgent: 'tester/bangumi-watch-planner'
     });
 
-    await (client as any).addSubjectToWatching(456);
+    await client.addSubjectToWatching(456);
 
     expect(fetch).toHaveBeenCalledWith(
       'https://api.bgm.tv/v0/users/-/collections/456',
@@ -451,7 +710,7 @@ describe('Bangumi client', () => {
   });
 
   it('adds an anime subject to the wishlist collection', async () => {
-    const fetch = vi.fn(async () => ({ ok: true, status: 204, text: async () => '' }));
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
     const client = createBangumiClient({
       fetch,
       getAccessToken: async () => 'token-1',
@@ -469,24 +728,68 @@ describe('Bangumi client', () => {
     );
   });
 
+  it('looks up one animation on the fixed subject endpoint without touching collections', async () => {
+    const fetch = vi.fn(async () => Response.json({
+      id: 789, type: 2, name: 'Test Anime', name_cn: '测试动画', date: '2026-07-01', eps: 12,
+      images: { medium: 'cover.jpg' }, url: 'https://untrusted.example', summary: 'not needed'
+    }));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    await expect(client.getAnimeSubject!(789)).resolves.toEqual({
+      id: 789, name: 'Test Anime', nameCn: '测试动画', airDate: '2026-07-01', eps: 12,
+      image: 'cover.jpg', url: 'https://bgm.tv/subject/789'
+    });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('https://api.bgm.tv/v0/subjects/789', expect.any(Object));
+  });
+
+  it('rejects invalid subject IDs without a request', async () => {
+    const fetch = vi.fn();
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    for (const id of [-1, 0, 0.5, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(client.getAnimeSubject!(id)).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('编号') });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-anime and malformed or unrelated subject responses', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ id: 789, type: 1, name: '漫画' }))
+      .mockResolvedValueOnce(Response.json({ id: 790, type: 2, name: '同名作品' }))
+      .mockResolvedValueOnce(Response.json({ id: 789, type: 2, name: ' ' }))
+      .mockResolvedValueOnce(Response.json({ id: 789, type: 2, name: '作品', name_cn: {} }));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    await expect(client.getAnimeSubject!(789)).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('动画') });
+    for (let i = 0; i < 3; i++) {
+      await expect(client.getAnimeSubject!(789)).rejects.toMatchObject({ statusCode: 502, expose: true, message: expect.stringContaining('数据') });
+    }
+  });
+
+  it('shows safe subject errors for missing entries, upstream errors and timeouts', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response('secret', { status: 404 }))
+      .mockRejectedValueOnce(new TypeError('secret'))
+      .mockRejectedValueOnce(new DOMException('secret', 'TimeoutError'));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test', maxRetries: 0 });
+    for (const [statusCode, keyword] of [[404, '找不到'], [502, '连接'], [504, '超时']] as const) {
+      const result = client.getAnimeSubject!(789);
+      await expect(result).rejects.toMatchObject({ statusCode, expose: true, message: expect.stringContaining(keyword) });
+      await expect(result).rejects.not.toThrow('secret');
+    }
+  });
+
   it('searches only anime subjects', async () => {
-    const fetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        total: 1,
-        data: [
-          {
-            id: 789,
-            type: 2,
-            name: 'Test Anime',
-            name_cn: '测试动画',
-            date: '2026-07-01',
-            eps: 12,
-            images: { common: 'cover.jpg' }
-          }
-        ]
-      })
+    const fetch = vi.fn(async () => Response.json({
+      total: 1,
+      data: [
+        {
+          id: 789,
+          type: 2,
+          name: 'Test Anime',
+          name_cn: '测试动画',
+          date: '2026-07-01',
+          eps: 12,
+          images: { common: 'cover.jpg' }
+        }
+      ]
     }));
     const client = createBangumiClient({
       fetch,
@@ -494,7 +797,7 @@ describe('Bangumi client', () => {
       userAgent: 'tester/bangumi-watch-planner'
     });
 
-    const results = await (client as any).searchAnimeSubjects('测试');
+    const results = await client.searchAnimeSubjects('测试');
 
     expect(fetch).toHaveBeenCalledWith(
       'https://api.bgm.tv/v0/search/subjects?limit=8&offset=0',
@@ -520,13 +823,13 @@ describe('Bangumi client', () => {
     const fetch = vi
       .fn()
       .mockRejectedValueOnce(new TypeError('fetch failed'))
-      .mockResolvedValueOnce({ ok: true, status: 204, text: async () => '' });
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
     const client = createBangumiClient({
       fetch,
       getAccessToken: async () => 'token-1',
       userAgent: 'tester/bangumi-watch-planner',
       retryDelayMs: 0
-    } as any);
+    });
 
     await client.markEpisodesWatched(123, [10]);
 

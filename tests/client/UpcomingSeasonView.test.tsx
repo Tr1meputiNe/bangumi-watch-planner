@@ -1,11 +1,47 @@
 // @vitest-environment jsdom
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import UpcomingSeasonView from '../../src/client/views/UpcomingSeasonView.js';
 import type { UpcomingSeasonData } from '../../src/server/types.js';
 
 describe('UpcomingSeasonView', () => {
+  it('can switch away from the default quarter and browse unmatched titles without a wishlist write', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('?offset=0')) return Response.json({ seasonKey: '2026Q3', available: true, items: [
+        { ...upcomingData().items[0], nameCn: '夏季预告', id: null, action: null, actionLabel: '在 Bangumi 搜索', url: 'https://bgm.tv/subject_search/test?cat=2' }
+      ] });
+      return Response.json(upcomingData());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<UpcomingSeasonView disabled={false} refreshVersion={0} onSyncStarted={vi.fn()} onError={vi.fn()} />);
+    await screen.findByRole('heading', { name: '2026 秋季新番' });
+    await userEvent.click(screen.getByRole('button', { name: /本季/ }));
+    expect(await screen.findByRole('heading', { name: '2026 夏季新番' })).toBeVisible();
+    expect(screen.getByText('夏季预告')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '加入想看' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '在 Bangumi 搜索' })).toHaveAttribute('href', 'https://bgm.tv/subject_search/test?cat=2');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+  it('ignores a late quarter response and keeps the selected season when filtering', async () => {
+    let finish!: (response: Response) => void;
+    const slow = new Promise<Response>((resolve) => { finish = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('offset=0')) return slow;
+      if (String(input).endsWith('offset=2')) return Response.json({ ...upcomingData(), seasonKey: '2027Q1', stale: true });
+      return Response.json(upcomingData());
+    }));
+    render(<UpcomingSeasonView disabled={false} refreshVersion={0} onSyncStarted={vi.fn()} onError={vi.fn()} />);
+    await screen.findByRole('heading', { name: '2026 秋季新番' });
+    await userEvent.click(screen.getByRole('button', { name: /本季/ }));
+    await userEvent.click(screen.getByRole('button', { name: /再下一季/ }));
+    await act(async () => finish(Response.json({ ...upcomingData(), seasonKey: '2026Q3' })));
+    expect(await screen.findByRole('heading', { name: '2027 冬季新番' })).toBeVisible();
+    expect(screen.getByText(/上次获取的片单/)).toBeVisible();
+    await userEvent.type(screen.getByRole('searchbox'), '新番一');
+    expect(screen.queryByText('新番二')).not.toBeInTheDocument();
+  });
+
   it('keeps a known premiere date visible when the broadcast hour is unknown', async () => {
     const data = upcomingData();
     data.items[0].airTime = '';
@@ -30,7 +66,7 @@ describe('UpcomingSeasonView', () => {
   it('keeps a pending mutation through refresh and restores its action on failure', async () => {
     let resolveAction!: (response: Response) => void;
     const actionResponse = new Promise<Response>((resolve) => { resolveAction = resolve; });
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === 'POST') return actionResponse;
       return Response.json(upcomingData());
     });
@@ -159,6 +195,143 @@ describe('UpcomingSeasonView', () => {
     render(<UpcomingSeasonView disabled={false} refreshVersion={0} onSyncStarted={vi.fn()} onError={vi.fn()} />);
 
     expect(await screen.findByText('Yuc 新番列表暂时不可用，请稍后重试。')).toBeInTheDocument();
+  });
+});
+
+describe('manual season matching', () => {
+  const matchKey = 'a'.repeat(64);
+  const anime = { id: 333, name: 'Original title', nameCn: '正确作品', image: null, airDate: '2026-10-02',
+    eps: 12, url: 'https://bgm.tv/subject/333' };
+  const stale = { ...anime, id: 444, nameCn: '旧结果' };
+
+  function setup(options: { expired?: boolean; matched?: boolean; search?: () => Promise<Response>; fail?: boolean } = {}) {
+    const data = upcomingData();
+    const preview = { ...data.items[0], id: null, matchKey, action: null, actionLabel: '在 Bangumi 搜索',
+      url: 'https://bgm.tv/subject_search/abc?cat=2' };
+    const writes: unknown[] = [];
+    let subjectId = options.matched ? 333 : null;
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === '/api/upcoming-season') {
+        return Response.json({ ...data, stale: options.expired, items: [subjectId === null ? preview :
+          { ...data.items[0], id: subjectId, matchKey, manualMatch: true, url: 'https://bgm.tv/subject/' + subjectId }, data.items[1]] });
+      }
+      if (url.startsWith('/api/search/anime?q=')) return options.search ? options.search()
+        : Response.json({ results: [anime, { ...anime, nameCn: '重复作品', id: 502 }] });
+      if (url.startsWith('/api/upcoming-season/match?subjectId=')) return Response.json({ ...anime, id: Number(url.split('=').at(-1)) });
+      if (url === '/api/upcoming-season/match' && init?.method === 'PUT') {
+        const payload = JSON.parse(String(init.body));
+        writes.push(payload);
+        if (options.fail) return Response.json({ error: '该片单已变化' }, { status: 409 });
+        subjectId = payload.subjectId;
+        return new Response(null, { status: 204 });
+      }
+      throw new Error('Unexpected request ' + url);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const user = userEvent.setup(), onSyncStarted = vi.fn();
+    render(<UpcomingSeasonView disabled={false} refreshVersion={0} onSyncStarted={onSyncStarted} onError={vi.fn()} />);
+    return { user, writes, fetcher, onSyncStarted };
+  }
+
+  it('filters unmatched cards and only persists a confirmed choice, never adding to the wishlist', async () => {
+    const { user, writes, fetcher, onSyncStarted } = setup();
+    const filter = await screen.findByRole('button', { name: /未匹配.*1/ });
+    await user.click(filter);
+    expect(screen.queryByText('新番二')).toBeNull();
+    expect(screen.getByRole('link', { name: '在 Bangumi 搜索' })).toHaveAttribute('href', expect.stringContaining('subject_search'));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: '手动匹配' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(await dialog.findByRole('button', { name: /重复作品/ })).toBeDisabled();
+    const confirm = dialog.getByRole('button', { name: '确认匹配' });
+    expect(confirm).toBeDisabled();
+    await user.click(dialog.getByRole('button', { name: /正确作品/ }));
+    expect(dialog.getByRole('button', { name: /正确作品/ })).toHaveTextContent('2026-10-02');
+    expect(writes).toHaveLength(0);
+    await user.click(confirm);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await user.click(filter);
+    expect(await screen.findByRole('button', { name: '加入想看' })).toBeEnabled();
+    expect(screen.getAllByRole('link', { name: '新番一' })[0]).toHaveAttribute('href', anime.url);
+    expect(writes).toEqual([{ seasonKey: '2026Q4', matchKey, subjectId: 333, previousSubjectId: null }]);
+    expect(onSyncStarted).not.toHaveBeenCalled();
+    expect(fetcher.mock.calls.some(([,init]) => init?.method === 'POST')).toBe(false);
+  });
+
+  it('handles pasted subject URLs and ignores stale title results, invalid links and cancelled dialogs', async () => {
+    let finish!: (response: Response) => void;
+    const { user, writes, fetcher } = setup({ search: () => new Promise(resolve => { finish = resolve; }) });
+    await user.click(await screen.findByRole('button', { name: '手动匹配' }));
+    const dialog = within(screen.getByRole('dialog'));
+    const input = dialog.getByRole('searchbox');
+    await user.clear(input);
+    await user.type(input, 'https://other.example/subject/333{Enter}');
+    expect(await dialog.findByRole('alert')).toHaveTextContent(/链接/);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await user.clear(input);
+    await user.type(input, 'https://bangumi.tv/subject/333?from=app{Enter}');
+    expect(await dialog.findByRole('button', { name: /正确作品/ })).toBeVisible();
+    expect(fetcher.mock.calls.at(-1)?.[0]).toBe('/api/upcoming-season/match?subjectId=333');
+    await act(async () => finish(Response.json({ results: [stale] })));
+    expect(dialog.queryByText('旧结果')).toBeNull();
+    await user.click(dialog.getByRole('button', { name: /正确作品/ }));
+    await user.clear(input);
+    expect(dialog.getByRole('button', { name: '确认匹配' })).toBeDisabled();
+    await user.click(dialog.getByRole('button', { name: '关闭' }));
+    expect(writes).toHaveLength(0);
+  });
+
+  it('keeps stale season cards read-only until the feed refreshes', async () => {
+    const { fetcher } = setup({ expired: true });
+    expect(await screen.findByRole('button', { name: '手动匹配' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '重新获取' })).toBeEnabled();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts titles containing a colon and shows the season once', async () => {
+    const { user, fetcher } = setup();
+    await user.click(await screen.findByRole('button', { name: '手动匹配' }));
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByText(/2026 秋季 ·/)).toBeVisible();
+    const input = dialog.getByRole('searchbox');
+    await user.click(dialog.getByRole('button', { name: '用原名搜' }));
+    expect(input).toHaveValue('Upcoming One');
+    expect(fetcher.mock.calls.at(-1)?.[0]).toBe('/api/search/anime?q=Upcoming%20One');
+    await user.clear(input);
+    await user.type(input, 'Re:Zero{Enter}');
+    await dialog.findByRole('button', { name: /正确作品/ });
+    expect(fetcher.mock.calls.at(-1)?.[0]).toBe('/api/search/anime?q=Re%3AZero');
+  });
+
+  it('supports correction by numeric ID and explicit removal without a collection write', async () => {
+    const { user, writes } = setup({ matched: true });
+    await user.click(await screen.findByRole('button', { name: /修改匹配/ }));
+    const input = screen.getByRole('dialog').querySelector('input')!;
+    await user.clear(input);
+    await user.type(input, '456{Enter}');
+    await user.click(await screen.findByRole('button', { name: /正确作品/ }));
+    await user.click(screen.getByRole('button', { name: '确认匹配' }));
+    await waitFor(() => expect(screen.getAllByRole('link', { name: '新番一' })[0]).toHaveAttribute('href', 'https://bgm.tv/subject/456'));
+    await user.click(screen.getByRole('button', { name: /修改匹配/ }));
+    await user.click(screen.getByRole('button', { name: '解除匹配' }));
+    expect(writes).toHaveLength(1);
+    await user.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByRole('button', { name: '手动匹配' })).toBeEnabled();
+    expect(writes).toEqual([
+      { seasonKey: '2026Q4', matchKey, previousSubjectId: 333, subjectId: 456 },
+      { seasonKey: '2026Q4', matchKey, previousSubjectId: 456, subjectId: null }
+    ]);
+  });
+
+  it('leaves the existing card unchanged if saving fails', async () => {
+    const { user } = setup({ fail: true });
+    await user.click(await screen.findByRole('button', { name: '手动匹配' }));
+    await user.click(await screen.findByRole('button', { name: /正确作品/ }));
+    await user.click(screen.getByRole('button', { name: '确认匹配' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('该片单已变化');
+    expect(screen.getByRole('dialog')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '加入想看' })).toBeNull();
   });
 });
 

@@ -28,7 +28,7 @@ describe('WishlistView', () => {
   it('keeps a pending start removed when a refreshed list still includes it', async () => {
     let resolveStart!: (response: Response) => void;
     const startResponse = new Promise<Response>((resolve) => { resolveStart = resolve; });
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === 'POST') return startResponse;
       return Response.json(wishlistData());
     }));

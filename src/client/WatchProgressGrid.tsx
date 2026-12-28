@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react';
 import type { EpisodeRow } from '../server/types.js';
 import { displayEpisodeTitle, episodeProgress } from '../shared/format.js';
 import { motionStyle } from './motion.js';
@@ -9,19 +10,38 @@ type Props = {
   totalEpisodes: number;
   disabled: boolean;
   motionKey: string;
+  currentEpisodeId?: number;
   onWatchedThrough(episodeId: number): void;
   onWatched(episodeId: number): void;
   onUnwatched(episodeId: number): void;
 };
 
-export default function WatchProgressGrid({ subjectTitle, episodes, totalEpisodes, disabled, motionKey, onWatchedThrough, onWatched, onUnwatched }: Props) {
+export default function WatchProgressGrid({ subjectTitle, episodes, totalEpisodes, disabled, motionKey, currentEpisodeId, onWatchedThrough, onWatched, onUnwatched }: Props) {
   const slots = buildProgressSlots(episodes, totalEpisodes);
+  const today = todayInShanghai();
+  const grid = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (currentEpisodeId === undefined) return;
+    const box = grid.current;
+    const current = box?.querySelector<HTMLButtonElement>('[aria-current="step"]');
+    if (!box || !current) return;
+    // Move only this grid. Leave the document and keyboard focus where the user put them.
+    const center = () => {
+      box.scrollTop = current.offsetTop - (box.clientHeight - current.offsetHeight) / 2;
+    };
+    center();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(center);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [currentEpisodeId, slots.length]);
 
   return (
-    <div className="watch-progress-grid" aria-label={`${subjectTitle}集数进度`}>
+    <div ref={grid} className="watch-progress-grid" aria-label={`${subjectTitle}集数进度`}>
       {slots.map(({ progress, episode }, index) => {
         const watched = episode?.collectionType === 2;
-        const aired = episode ? hasAired(episode.airdate) : false;
+        const aired = episode ? hasAired(episode.airdate, today) : false;
         const state = !episode ? 'is-missing' : watched ? 'is-watched' : aired ? 'is-aired' : 'is-unaired';
         const episodeLabel = `${subjectTitle}${episode && episode.episodeType !== 0 ? ' 特别篇' : ''} 第 ${progress} 集`;
         return (
@@ -39,6 +59,7 @@ export default function WatchProgressGrid({ subjectTitle, episodes, totalEpisode
             }}
             disabled={disabled || !episode}
             aria-label={`${episodeLabel} ${!episode ? '尚未同步' : watched ? '取消看过' : '标为看过'}`}
+            aria-current={episode && !watched && episode.id === currentEpisodeId ? 'step' : undefined}
             aria-pressed={episode ? watched : undefined}
             title={!episode ? `第 ${progress} 集 · 尚未同步` : `${displayEpisodeTitle(episode.name, episode.nameCn, episode.sort)}${episode.airdate ? ` · ${episode.airdate}` : ''}`}
           >
@@ -74,11 +95,11 @@ function compareProgress(a: EpisodeRow, b: EpisodeRow): number {
   return episodeProgress(a) - episodeProgress(b) || a.episodeType - b.episodeType || a.id - b.id;
 }
 
-function hasAired(airdate: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(airdate) && airdate <= todayInShanghai();
+function hasAired(airdate: string, today: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(airdate) && airdate <= today;
 }
 
-function formatEpisodeProgress(progress: number): string {
+export function formatEpisodeProgress(progress: number): string {
   if (!Number.isFinite(progress)) return '?';
   return Number.isInteger(progress) ? String(progress).padStart(2, '0') : String(progress);
 }

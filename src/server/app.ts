@@ -1,5 +1,10 @@
 import fastify from 'fastify';
+import type { MediaService } from './media.js';
+import type { MikanResult } from './mikan.js';
+import { registerMedia } from './media-routes.js';
+import { seasonMatchInput } from './season-matches.js';
 import fastifyStatic from '@fastify/static';
+import { unavailableRss, type RssDownloads } from './rss-downloads.js';
 import { createCoverImageLoader, type CoverImageLoader } from './cover-images.js';
 import type { DashboardService, OAuthConfigInput, OAuthManager, SettingsService } from './types.js';
 
@@ -12,12 +17,21 @@ type AppDeps = {
   logger?: boolean;
   apiToken?: string | null;
   coverImages?: CoverImageLoader;
+  rss?: {
+    downloads: RssDownloads;
+    allowedClients: string[];
+    media?: MediaService;
+    lookup?: (subjectId: number) => Promise<MikanResult>;
+    authority?: string;
+  };
 };
 
 const API_TOKEN_COOKIE = 'bwp_token';
 
-export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUserLoaded, logger = false, apiToken = null, coverImages = createCoverImageLoader() }: AppDeps) {
-  const app = fastify({ logger });
+export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUserLoaded, logger = false, apiToken = null, coverImages = createCoverImageLoader(), rss }: AppDeps) {
+  const app = fastify({ logger: logger ? {
+    serializers: { req: (req: { method: string; url: string }) => ({ method: req.method, url: req.url.split('?', 1)[0] }) }
+  } : false });
 
   app.get<{ Querystring: { url?: string } }>('/api/images/cover', async (request, reply) => {
     reply.header('cache-control', 'no-store');
@@ -28,6 +42,13 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
   });
 
   app.addHook('preHandler', async (request, reply) => {
+    if (rss && (request.url.startsWith('/api/media') || /^\/api\/subjects\/\d+\/(?:mikan|rss)/.test(request.url))) {
+      const origin = request.headers.origin;
+      if ((rss.authority && request.host !== rss.authority) ||
+          (origin && origin !== `${request.protocol}://${request.host}`)) {
+        return reply.code(403).send({ error: '请从 Planner 本站访问。' });
+      }
+    }
     if (!apiToken) return;
     if (!request.url.startsWith('/api/')) return;
     if (request.url.startsWith('/api/events')) {
@@ -119,13 +140,77 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
   app.get<{ Params: { subjectId: string } }>('/api/subjects/:subjectId/episodes', async (request) => ({
     episodes: await dashboard.getSubjectEpisodes(parsePositiveInteger(request.params.subjectId))
   }));
+  const canUseRss = (ip: string) => rss?.allowedClients.includes(ip.replace(/^::ffff:/, '')) ?? false;
+  registerMedia(app, {
+    media: rss?.media, allowed: canUseRss,
+    authenticated: request => !apiToken || parseCookieValue(request.headers.cookie, API_TOKEN_COOKIE) === apiToken
+      || request.headers['x-bwp-token'] === apiToken
+  });
+  app.get<{ Params: { subjectId: string } }>('/api/subjects/:subjectId/mikan', async (request, reply) => {
+    if (!rss?.lookup || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用蜜柑匹配。' });
+    return rss.lookup(parsePositiveInteger(request.params.subjectId));
+  });
+  app.get<{ Params: { subjectId: string } }>('/api/subjects/:subjectId/rss', async (request) => {
+    if (!rss || !canUseRss(request.ip)) return unavailableRss;
+    return rss.downloads.get(parsePositiveInteger(request.params.subjectId));
+  });
+  app.put<{ Params: { subjectId: string } }>('/api/subjects/:subjectId/rss', async (request, reply) => {
+    if (!rss || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
+    const subjectId = parsePositiveInteger(request.params.subjectId);
+    const result = await rss.downloads.save(subjectId, request.body);
+    if (result.binding?.enabled && result.binding.backfill) {
+      // Give qB time to populate a newly added feed. The scheduler retries later.
+      const check = () => void rss.downloads.poll(subjectId).catch(() => app.log.warn('RSS 补齐未看集数失败，将在下轮检查时重试。'));
+      if (result.items.length) check();
+      else setTimeout(check, 3000).unref();
+    }
+    return result;
+  });
+  app.post<{ Params: { subjectId: string }; Body: { articleId?: unknown } }>(
+    '/api/subjects/:subjectId/rss/download', async (request, reply) => {
+      if (!rss || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
+      await rss.downloads.download(parsePositiveInteger(request.params.subjectId), request.body?.articleId);
+      return reply.code(204).send();
+    }
+  );
+  app.post<{ Params: { subjectId: string }; Body: { url?: unknown; episodeId?: unknown } }>(
+    '/api/subjects/:subjectId/rss/download-episode', async (request, reply) => {
+      if (!rss || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
+      return rss.downloads.downloadEpisode(parsePositiveInteger(request.params.subjectId),
+        parseFeedUrl(request.body?.url), request.body?.episodeId);
+    }
+  );
+  app.post<{ Params: { subjectId: string }; Body: { url?: unknown } }>(
+    '/api/subjects/:subjectId/rss/download-all', async (request, reply) => {
+      if (!rss || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
+      return rss.downloads.downloadAll(parsePositiveInteger(request.params.subjectId), parseFeedUrl(request.body?.url));
+    }
+  );
   app.get('/api/backlog', async () => dashboard.getBacklog());
   app.get('/api/held', async () => dashboard.getHeldSubjects());
   app.get<{ Querystring: { q?: string; year?: string } }>('/api/wishlist', async (request) =>
     dashboard.getWishlist(request.query.q ?? '', parseWishlistYear(request.query.year))
   );
   app.get('/api/calendar', async () => dashboard.getCalendar());
-  app.get('/api/upcoming-season', async () => dashboard.getUpcomingSeason());
+  app.get<{ Querystring: { subjectId?: string } }>('/api/upcoming-season/match', async (request, reply) => {
+    const id = request.query.subjectId;
+    if (typeof id !== 'string') return reply.code(400).send({ error: '请输入一个 Bangumi 条目编号。' });
+    return dashboard.getAnimeSubject(parsePositiveInteger(id));
+  });
+  app.put('/api/upcoming-season/match', async (request, reply) => {
+    const match = seasonMatchInput.safeParse(request.body);
+    if (!match.success) return reply.code(400).send({ error: '请核对季度、片名和 Bangumi 条目编号。' });
+    await dashboard.saveSeasonMatch(match.data);
+    return reply.code(204).send();
+  });
+  app.get<{ Querystring: { offset?: string } }>('/api/upcoming-season', async (request, reply) => {
+    const { offset = '1' } = request.query;
+    if (offset === '-1') return dashboard.getUpcomingSeason(-1);
+    if (offset === '0') return dashboard.getUpcomingSeason(0);
+    if (offset === '1') return dashboard.getUpcomingSeason(1);
+    if (offset === '2') return dashboard.getUpcomingSeason(2);
+    return reply.code(400).send({ error: '季度超出可浏览范围' });
+  });
   app.put<{
     Params: { subjectId: string };
     Body: { airDate?: string; airTime?: string; dateShiftDays?: number };
@@ -179,11 +264,21 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
     return reply.code(204).send();
   });
 
-  app.post<{ Params: { subjectId: string }; Body: { episodeId?: number } }>('/api/subjects/:subjectId/watched-through', async (request, reply) => {
-    await dashboard.markSubjectEpisodesWatchedThrough(
+  app.post<{ Params: { subjectId: string }; Body: { episodeId?: number; includeChanges?: boolean } }>('/api/subjects/:subjectId/watched-through', async (request, reply) => {
+    const episodeIds = await dashboard.markSubjectEpisodesWatchedThrough(
       parsePositiveInteger(request.params.subjectId),
       parsePositiveInteger(String(request.body?.episodeId ?? ''))
     );
+    if (request.body?.includeChanges === true) return { episodeIds };
+    return reply.code(204).send();
+  });
+
+  app.post<{ Params: { subjectId: string }; Body: { episodeIds?: number[] } }>('/api/subjects/:subjectId/unwatched', async (request, reply) => {
+    const episodeIds = request.body?.episodeIds;
+    if (!Array.isArray(episodeIds) || !episodeIds.length || episodeIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+      return reply.code(400).send({ error: '请提供有效的集数列表' });
+    }
+    await dashboard.markSubjectEpisodesUnwatched(parsePositiveInteger(request.params.subjectId), episodeIds);
     return reply.code(204).send();
   });
 
@@ -280,6 +375,13 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
   }
 
   return app;
+}
+
+function parseFeedUrl(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > 512) {
+    throw Object.assign(new Error('请先确认已保存的 RSS 链接。'), { statusCode: 400 });
+  }
+  return value;
 }
 
 function parsePositiveInteger(value: string): number {

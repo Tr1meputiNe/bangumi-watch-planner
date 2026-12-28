@@ -31,7 +31,7 @@ describe('OAuth callback to free backlog flow', () => {
     const episodeStatuses = new Map<number, number>([[456, 0], [1241, 0], [1242, 0], [2011, 0], [2012, 0]]);
     let refreshToken: string | null = null;
 
-    const fetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
       const url = String(input);
 
       if (url === 'https://bgm.tv/oauth/access_token') {

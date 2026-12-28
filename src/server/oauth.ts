@@ -40,14 +40,18 @@ const OAUTH_STATE = 'oauth_state';
 const USERNAME = 'username';
 const NICKNAME = 'nickname';
 const LAST_SYNC_AT = 'last_sync_at';
+const REAUTHORIZATION_REQUIRED = 'reauthorization_required';
+const RENEW_WINDOW_MS = 30 * 60_000;
 
 export function createOAuthManager(deps: OAuthDeps): OAuthManager {
   const fetchImpl = deps.fetch ?? fetch;
   const randomState = deps.randomState ?? (() => randomBytes(24).toString('hex'));
   const redirectUri = `${deps.baseUrl.replace(/\/$/, '')}/auth/callback`;
   let accessTokenRequest: Promise<string> | null = null;
+  let authRevision = 0;
+  let pendingToken: { token: TokenResponse; expiresAt: number; revision: number } | null = null;
 
-  async function exchangeToken(params: Record<string, string>): Promise<TokenResponse> {
+  async function exchangeToken(params: Record<string, string>, revision: number): Promise<TokenResponse> {
     const response = await fetchImpl('https://bgm.tv/oauth/access_token', {
       method: 'POST',
       headers: {
@@ -59,10 +63,17 @@ export function createOAuthManager(deps: OAuthDeps): OAuthManager {
       if (error instanceof Error && error.name === 'TimeoutError') {
         throw oauthError('Bangumi 登录服务响应超时，请稍后重试', 502);
       }
-      throw error;
+      throw oauthError('Bangumi 登录服务暂时不可用，请稍后重试', 502);
     });
 
     if (!response.ok) {
+      if (params.grant_type === 'refresh_token' && response.status === 400) {
+        const details = await response.json().catch(() => null) as { error?: unknown } | null;
+        if (details?.error === 'invalid_grant' && revision === authRevision) {
+          await deps.settings.set(REAUTHORIZATION_REQUIRED, 'true');
+          throw oauthError('Bangumi 授权已失效，请重新授权', 401);
+        }
+      }
       throw oauthError(
         response.status >= 500
           ? 'Bangumi 登录服务暂时不可用，请稍后重试'
@@ -90,47 +101,108 @@ export function createOAuthManager(deps: OAuthDeps): OAuthManager {
     return credentials;
   }
 
-  async function storeToken(token: TokenResponse): Promise<void> {
-    if (token.refresh_token) {
-      await deps.tokenStore.setRefreshToken(token.refresh_token);
+  async function storeToken(token: TokenResponse, revision: number): Promise<void> {
+    if (revision !== authRevision) return;
+    if (!token.access_token || !Number.isFinite(token.expires_in) || token.expires_in <= 0) {
+      throw oauthError('Bangumi 登录服务返回了无效凭据，请稍后重试', 502);
     }
-    await deps.settings.set(ACCESS_TOKEN, token.access_token);
-    const expiresAt = Date.now() + token.expires_in * 1000 - 60_000;
-    await deps.settings.set(ACCESS_TOKEN_EXPIRES_AT, String(expiresAt));
-    await deps.settings.set(AUTH_MODE, 'oauth');
+    // Keep a rotated refresh only in process memory until secure persistence succeeds.
+    // Retrying the old refresh after a successful remote rotation can revoke the session.
+    pendingToken = { token, expiresAt: Date.now() + token.expires_in * 1000 - 60_000, revision };
+    await persistPendingToken();
   }
 
-  async function loadAccessToken(): Promise<string> {
+  async function persistPendingToken(): Promise<void> {
+    const pending = pendingToken;
+    if (!pending) return;
+    const current = () => pendingToken === pending && pending.revision === authRevision;
+    if (!current()) return;
+    if (pending.token.refresh_token) await deps.tokenStore.setRefreshToken(pending.token.refresh_token);
+    if (!current()) return;
+    await deps.settings.set(ACCESS_TOKEN, pending.token.access_token);
+    if (!current()) return;
+    await deps.settings.set(ACCESS_TOKEN_EXPIRES_AT, String(pending.expiresAt));
+    if (!current()) return;
+    await deps.settings.set(AUTH_MODE, 'oauth');
+    if (!current()) return;
+    await deps.settings.set(REAUTHORIZATION_REQUIRED, 'false');
+    if (pendingToken === pending) pendingToken = null;
+  }
+
+  async function loadAccessToken(proactive = false): Promise<string> {
+    const revision = authRevision;
+    if (pendingToken) {
+      try { await persistPendingToken(); } catch (error) {
+        if (!proactive && pendingToken && pendingToken.expiresAt > Date.now()) return pendingToken.token.access_token;
+        throw error;
+      }
+    }
     const accessToken = await getCachedAccessToken();
-    if (accessToken) return accessToken;
     if (await deps.settings.get(AUTH_MODE) === 'personal') {
+      if (accessToken) return accessToken;
       throw oauthError('个人令牌已失效，请重新连接 Bangumi', 401);
     }
+    if (await deps.settings.get(REAUTHORIZATION_REQUIRED) === 'true') {
+      if (accessToken) return accessToken;
+      throw oauthError('Bangumi 授权已失效，请重新授权', 401);
+    }
+    if (accessToken && !proactive) return accessToken;
 
+    // Proactive reads warm Keychain's in-memory fallback while it is available,
+    // even when foreground auth/status needs only the still-valid access token.
     const refreshToken = await deps.tokenStore.getRefreshToken();
+    const expiresAt = Number(await deps.settings.get(ACCESS_TOKEN_EXPIRES_AT));
+    if (accessToken && expiresAt > Date.now() + RENEW_WINDOW_MS) return accessToken;
     if (!refreshToken) {
+      if (accessToken) return accessToken;
       throw oauthError('Bangumi 尚未登录', 401);
     }
 
     const credentials = await assertConfigured();
-    const token = await exchangeToken({
-      grant_type: 'refresh_token',
-      client_id: credentials.clientId,
-      client_secret: credentials.clientSecret,
-      refresh_token: refreshToken,
-      redirect_uri: redirectUri
-    });
-    await storeToken(token);
+    let token: TokenResponse;
+    try {
+      token = await exchangeToken({
+        grant_type: 'refresh_token',
+        client_id: credentials.clientId,
+        client_secret: credentials.clientSecret,
+        refresh_token: refreshToken,
+        redirect_uri: redirectUri
+      }, revision);
+    } catch (error) {
+      const current = revision !== authRevision ? await getCachedAccessToken() : null;
+      if (current) return current;
+      throw error;
+    }
+    if (revision !== authRevision) {
+      const current = await getCachedAccessToken();
+      if (current) return current;
+      throw oauthError('登录状态已更新，请稍后重试', 409);
+    }
+    try { await storeToken(token, revision); } catch (error) {
+      if (!proactive && pendingToken && pendingToken.expiresAt > Date.now()) return pendingToken.token.access_token;
+      throw error;
+    }
+    if (revision !== authRevision) {
+      const current = await getCachedAccessToken();
+      if (current) return current;
+      throw oauthError('登录状态已更新，请稍后重试', 409);
+    }
     return token.access_token;
   }
 
   async function getCachedAccessToken(): Promise<string | null> {
+    if (pendingToken && pendingToken.expiresAt > Date.now()) return pendingToken.token.access_token;
     const [accessToken, expiresAtValue] = await Promise.all([
       deps.settings.get(ACCESS_TOKEN),
       deps.settings.get(ACCESS_TOKEN_EXPIRES_AT)
     ]);
     const expiresAt = Number(expiresAtValue);
     return accessToken && Number.isFinite(expiresAt) && expiresAt > Date.now() ? accessToken : null;
+  }
+
+  function requestAccessToken(proactive = false): Promise<string> {
+    accessTokenRequest ??= loadAccessToken(proactive).finally(() => { accessTokenRequest = null; });
+    return accessTokenRequest;
   }
 
   return {
@@ -163,11 +235,14 @@ export function createOAuthManager(deps: OAuthDeps): OAuthManager {
           throw oauthError('个人令牌无效或已过期，请重新生成', 400);
         }
         // Only persist after both identity and the real remote expiry are verified.
+        authRevision += 1;
+        pendingToken = null;
         await deps.settings.set(ACCESS_TOKEN, accessToken);
         await deps.settings.set(ACCESS_TOKEN_EXPIRES_AT, String(expires * 1000));
         await deps.settings.set(AUTH_MODE, 'personal');
         await deps.settings.set(USERNAME, user.username);
         await deps.settings.set(NICKNAME, typeof user.nickname === 'string' ? user.nickname : user.username);
+        await deps.settings.set(REAUTHORIZATION_REQUIRED, 'false');
       } catch (error) {
         if (error instanceof Error && 'expose' in error) throw error;
         throw oauthError(signal.aborted ? 'Bangumi 连接超时，请稍后重试' : 'Bangumi 暂时无法连接，请稍后重试', 502);
@@ -175,8 +250,10 @@ export function createOAuthManager(deps: OAuthDeps): OAuthManager {
     },
 
     async invalidateAccessToken(rejectedToken) {
+      const rejectedPending = pendingToken && (!rejectedToken || pendingToken.token.access_token === rejectedToken);
+      if (rejectedPending && pendingToken) pendingToken.expiresAt = 0;
       const current = await deps.settings.get(ACCESS_TOKEN);
-      if (rejectedToken && rejectedToken !== current) return;
+      if (rejectedToken && rejectedToken !== current && !rejectedPending) return;
       await deps.settings.set(ACCESS_TOKEN, '');
       await deps.settings.set(ACCESS_TOKEN_EXPIRES_AT, '');
     },
@@ -201,6 +278,7 @@ export function createOAuthManager(deps: OAuthDeps): OAuthManager {
         throw oauthError('Bangumi 登录链接已失效，请重新登录', 400);
       }
 
+      const revision = authRevision;
       const token = await exchangeToken({
         grant_type: 'authorization_code',
         client_id: credentials.clientId,
@@ -208,31 +286,54 @@ export function createOAuthManager(deps: OAuthDeps): OAuthManager {
         code,
         redirect_uri: redirectUri,
         state
-      });
-      await storeToken(token);
+      }, revision);
+      if (revision !== authRevision) return;
+      const confirmedRevision = ++authRevision;
+      await storeToken(token, confirmedRevision);
+      if (confirmedRevision !== authRevision) return;
       await deps.settings.set(OAUTH_STATE, '');
     },
 
     getAccessToken() {
-      accessTokenRequest ??= loadAccessToken().finally(() => { accessTokenRequest = null; });
-      return accessTokenRequest;
+      return requestAccessToken().catch(async (error) => {
+        const accessToken = await getCachedAccessToken();
+        if (accessToken) return accessToken;
+        throw error;
+      });
+    },
+
+    async maintainSession() {
+      if (!pendingToken && (await deps.settings.get(AUTH_MODE) === 'personal' || !await deps.settings.get(USERNAME))) return;
+      await requestAccessToken(true);
     },
 
     async getAuthStatus() {
-      const [username, nickname, lastSyncAt, refreshToken, accessToken, launchAgentInstalled, notificationsEnabled, credentials, mode] = await Promise.all([
+      const [username, nickname, lastSyncAt, accessToken, launchAgentInstalled, notificationsEnabled, credentials, savedMode, reauthorization, savedExpiry] = await Promise.all([
         deps.settings.get(USERNAME),
         deps.settings.get(NICKNAME),
         deps.settings.get(LAST_SYNC_AT),
-        deps.tokenStore.getRefreshToken(),
         getCachedAccessToken(),
         deps.getLaunchAgentInstalled?.() ?? Promise.resolve(false),
         deps.notificationsEnabled?.() ?? Promise.resolve(true),
         getCredentials(),
-        deps.settings.get(AUTH_MODE)
+        deps.settings.get(AUTH_MODE),
+        deps.settings.get(REAUTHORIZATION_REQUIRED),
+        deps.settings.get(ACCESS_TOKEN_EXPIRES_AT)
       ]);
+      const mode = pendingToken ? 'oauth' : savedMode === 'personal' ? 'personal' : 'oauth';
+      const reauthorizationRequired = !pendingToken && reauthorization === 'true';
+      const expiresAt = pendingToken?.expiresAt ?? Number(savedExpiry);
+      // A valid access token (or personal-token login) does not need Keychain access.
+      // Temporary Keychain unavailability must not turn an otherwise valid session into a logout.
+      const refreshToken = !accessToken && !reauthorizationRequired && username && mode !== 'personal'
+        ? await deps.tokenStore.getRefreshToken()
+        : null;
 
       return {
-        authenticated: Boolean(username && (accessToken || (mode !== 'personal' && refreshToken))),
+        authenticated: Boolean(username && (accessToken || (!reauthorizationRequired && mode !== 'personal' && refreshToken))),
+        authMode: mode,
+        reauthorizationRequired,
+        expiresAt: Number.isFinite(expiresAt) && expiresAt > 0 && expiresAt <= 8.64e15 ? new Date(expiresAt).toISOString() : null,
         username,
         nickname,
         lastSyncAt,

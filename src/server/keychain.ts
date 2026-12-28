@@ -33,28 +33,52 @@ export function createKeychainTokenStore(
   service = 'bangumi-watch-planner',
   account = 'refresh-token'
 ): RefreshTokenStore {
+  let lastCredential: string | null = null;
+  const security = (args: string[]) => execFileAsync('security', args, { timeout: 5000, maxBuffer: 64 * 1024 });
+
   return {
     async getRefreshToken() {
       try {
-        const { stdout } = await execFileAsync('security', ['find-generic-password', '-s', service, '-a', account, '-w']);
-        return stdout.trim() || null;
-      } catch {
-        return null;
+        // Always consult Keychain so external rotation and deletion take effect.
+        const { stdout } = await security(['find-generic-password', '-s', service, '-a', account, '-w']);
+        lastCredential = stdout.trim() || null;
+        return lastCredential;
+      } catch (error) {
+        if (isMissingKeychainItem(error)) {
+          lastCredential = null;
+          return null;
+        }
+        if (lastCredential) return lastCredential;
+        throw keychainUnavailable();
       }
     },
 
     async setRefreshToken(value) {
-      await execFileAsync('security', ['add-generic-password', '-U', '-s', service, '-a', account, '-w', value]);
+      try {
+        await security(['add-generic-password', '-U', '-s', service, '-a', account, '-w', value]);
+        lastCredential = value.trim() || null;
+      } catch {
+        throw keychainUnavailable();
+      }
     },
 
     async deleteRefreshToken() {
       try {
-        await execFileAsync('security', ['delete-generic-password', '-s', service, '-a', account]);
-      } catch {
-        // Deleting a non-existent Keychain item is a harmless no-op.
+        await security(['delete-generic-password', '-s', service, '-a', account]);
+      } catch (error) {
+        if (!isMissingKeychainItem(error)) throw keychainUnavailable();
       }
+      lastCredential = null;
     }
   };
+}
+
+function isMissingKeychainItem(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 44;
+}
+
+function keychainUnavailable(): Error {
+  return Object.assign(new Error('系统钥匙串暂时无法访问，请解锁后重试'), { statusCode: 503, expose: true });
 }
 
 export function createWindowsTokenStore(path: string, powershell: PowerShellRunner): RefreshTokenStore {

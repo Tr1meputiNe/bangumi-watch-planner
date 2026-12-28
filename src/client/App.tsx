@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import CoverImage from './CoverImage.js';
+import { AnimeSearchPanel, useAnimeSearch } from './AnimeSearch.js';
+import { BangumiLoading, BangumiLogin, PersonalTokenForm, type PendingAuthAction } from './BangumiConnection.js';
+import { MediaLibraryButton, MediaProvider } from './Media.js';
+import { useViewData } from './useViewData.js';
 import {
   CalendarCheck2,
   ChevronDown,
@@ -7,16 +10,18 @@ import {
   HeartPlus,
   LibraryBig,
   ListVideo,
+  Moon,
   MoreHorizontal,
   RadioTower,
+  RefreshCw,
+  Search,
+  Sun,
   Telescope,
   TvMinimalPlay,
   X,
   type LucideIcon
 } from 'lucide-react';
 import {
-  addSubjectToWishlist,
-  addSubjectToWatching,
   dismissFailedOperation,
   getAuthStatus,
   getBacklog,
@@ -25,23 +30,20 @@ import {
   getHeldSubjects,
   getSyncStatus,
   retryOperation,
-  resumeHeldSubject,
   saveOAuthConfig,
   savePersonalAccessToken,
-  searchAnime,
   startSync,
-  startFullSync,
-  startSubject
+  startFullSync
 } from './api.js';
-import type { AnimeSearchResult, AuthStatus, BacklogData, DashboardData, DashboardEvent, DashboardSubject, SyncDiagnostics, SyncStatus } from '../server/types.js';
-import { displaySubjectName, formatDateTime } from '../shared/format.js';
+import type { AuthStatus, DashboardData, DashboardEvent, SyncDiagnostics, SyncStatus } from '../server/types.js';
+import { formatDateTime } from '../shared/format.js';
 import BacklogView from './views/BacklogView.js';
-import CalendarView, { type CalendarViewState } from './views/CalendarView.js';
+import CalendarView from './views/CalendarView.js';
 import WatchingView from './views/WatchingView.js';
 import HeldView from './views/HeldView.js';
 import WishlistView from './views/WishlistView.js';
 import UpcomingSeasonView from './views/UpcomingSeasonView.js';
-import { commitWithMotion, MotionValue, motionStyle } from './motion.js';
+import { commitWithMotion, MotionValue } from './motion.js';
 
 type LoadState = {
   auth: AuthStatus | null;
@@ -49,15 +51,7 @@ type LoadState = {
   error: string | null;
 };
 
-type BacklogState = {
-  data: BacklogData | null;
-  loading: boolean;
-  error: string | null;
-};
-
 type ActiveView = 'today' | 'watching' | 'backlog' | 'held' | 'wishlist' | 'upcoming' | 'calendar';
-type PendingAction = 'search' | 'oauth' | 'token';
-type SearchDestination = 'backlog' | 'wishlist';
 
 const secondaryViewLabels: Partial<Record<ActiveView, string>> = {
   held: '搁置',
@@ -67,23 +61,33 @@ const secondaryViewLabels: Partial<Record<ActiveView, string>> = {
 };
 
 const emptyState: LoadState = { auth: null, dashboard: null, error: null };
-const emptyBacklogState: BacklogState = { data: null, loading: false, error: null };
-const emptyCalendarState: CalendarViewState = { days: null, error: null, loading: false };
-const emptyHeldState = { data: null as DashboardSubject[] | null, loading: false, error: null as string | null };
+
+function initialDarkMode() {
+  try {
+    const saved = window.localStorage.getItem('bwp.theme');
+    if (saved === 'dark' || saved === 'light') return saved === 'dark';
+  } catch {
+    // Browsers can disable local storage.
+  }
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+}
 
 export default function App() {
   const [state, setState] = useState<LoadState>(emptyState);
   const [activeView, setActiveView] = useState<ActiveView>('today');
+  const [dark, setDark] = useState(initialDarkMode);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchDialog = useRef<HTMLDialogElement>(null);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const connectionPanel = useRef<HTMLElement>(null);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [backlogState, setBacklogState] = useState<BacklogState>(emptyBacklogState);
-  const [calendarState, setCalendarState] = useState<CalendarViewState>(emptyCalendarState);
-  const [heldState, setHeldState] = useState(emptyHeldState);
-  const [oauthForm, setOauthForm] = useState({ clientId: '', clientSecret: '' });
-  const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingAuthAction | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [syncFailure, setSyncFailure] = useState<string | null>(null);
   const [dismissedLastError, setDismissedLastError] = useState<string | null>(null);
   const [resolvingOperationId, setResolvingOperationId] = useState<number | null>(null);
+  const [connectionOpen, setConnectionOpen] = useState(false);
   const [collectionRefreshVersion, setCollectionRefreshVersion] = useState(0);
   const [subjectRefreshVersion, setSubjectRefreshVersion] = useState(0);
   const syncHandoffStarted = useRef(false);
@@ -91,21 +95,60 @@ export default function App() {
   const firstMoreTabRef = useRef<HTMLButtonElement>(null);
   const moreButtonRef = useRef<HTMLButtonElement>(null);
   const syncRequestVersion = useRef(0);
-  const loadVersions = useRef({ auth: 0, dashboard: 0, backlog: 0, calendar: 0, held: 0, search: 0 });
-  const searchActions = useRef(new Set<number>());
-  const searchPending = useRef(false);
-  const [pendingSearchIds, setPendingSearchIds] = useState<Set<number>>(new Set());
+  const loadVersions = useRef({ auth: 0, dashboard: 0 });
   const [syncStarting, setSyncStarting] = useState(false);
   const syncStartingRef = useRef(false);
-  const submittedSearchKeyword = useRef('');
-  const [animeSearch, setAnimeSearch] = useState<SearchState>({
-    error: null,
-    keyword: '',
-    resultKeyword: null,
-    results: []
-  });
-  const isPending = pendingAction === 'oauth' || pendingAction === 'token';
+  const isPending = pendingAction !== null;
   const isSyncing = syncStatus?.state === 'running';
+  const pendingWrites = state.dashboard?.syncDiagnostics?.pendingOperations ?? 0;
+  const visibleSyncError = syncFailure || (syncStatus?.state === 'error' ? syncStatus.error : null) || state.dashboard?.lastError;
+  const retryingCloud = !state.auth?.reauthorizationRequired && (syncFailure || syncStatus?.state === 'error'
+    ? syncStatus?.retryPending && syncStatus.error === visibleSyncError
+    : state.dashboard?.syncDiagnostics?.retryPending);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  }, [dark]);
+
+  function toggleTheme() {
+    setDark(!dark);
+    try {
+      window.localStorage.setItem('bwp.theme', dark ? 'light' : 'dark');
+    } catch {
+      // Theme changes still apply in the current window.
+    }
+  }
+
+  useEffect(() => {
+    if (!state.auth?.authenticated) return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.key !== '/' || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
+      if (event.target instanceof Element && event.target.closest('input, select, textarea, [contenteditable], dialog')) return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      event.preventDefault();
+      setMoreOpen(false);
+      setSearchOpen(true);
+    };
+    document.addEventListener('keydown', shortcut);
+    return () => document.removeEventListener('keydown', shortcut);
+  }, [state.auth?.authenticated]);
+
+  useEffect(() => {
+    const dialog = searchDialog.current;
+    if (!searchOpen || !dialog) return;
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.open = true;
+    dialog.querySelector('input')?.focus();
+  }, [searchOpen]);
+
+  function closeSearch() {
+    setSearchOpen(false);
+    searchButton.current?.focus();
+  }
+
+  useEffect(() => {
+    if (connectionOpen) connectionPanel.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [connectionOpen]);
 
   useEffect(() => {
     activeViewRef.current = activeView;
@@ -129,15 +172,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!state.error) return;
+    // The initial connection screen has no other way to retry.
+    if (!state.auth || !state.error) return;
     const timer = window.setTimeout(() => {
       setState((current) => current.error === state.error ? { ...current, error: null } : current);
     }, 8_000);
     return () => window.clearTimeout(timer);
-  }, [state.error]);
+  }, [state.auth, state.error]);
 
   const acceptSyncStarted = useCallback((status: SyncStatus) => {
     syncRequestVersion.current += 1;
+    setSyncFailure(null);
+    setDismissedLastError(null);
     setSyncStatus(status);
   }, []);
 
@@ -170,83 +216,68 @@ export default function App() {
     }
   }, [showError]);
 
-  const loadBacklog = useCallback(async () => {
-    const version = ++loadVersions.current.backlog;
-    setBacklogState((current) => ({ ...current, loading: true, error: null }));
+  const refreshConnection = useCallback(async () => {
+    const version = ++loadVersions.current.auth;
     try {
-      const data = await getBacklog();
-      if (version !== loadVersions.current.backlog) return;
-      commitWithMotion(() => setBacklogState({ data, loading: false, error: null }));
-    } catch (error) {
-      if (version !== loadVersions.current.backlog) return;
-      const message = error instanceof Error ? error.message : String(error);
-      setBacklogState((current) => ({ ...current, loading: false, error: message }));
-      showError(message);
+      const auth = await getAuthStatus();
+      if (version === loadVersions.current.auth) setState((current) => ({ ...current, auth }));
+    } catch {
+      // A temporary network or Keychain outage must leave the current page usable.
     }
-  }, [showError]);
+  }, []);
+
+  useEffect(() => {
+    if (state.auth?.reauthorizationRequired) setConnectionOpen(true);
+  }, [state.auth?.reauthorizationRequired]);
+
+  const [backlogState, loadBacklog] = useViewData(
+    getBacklog, Boolean(state.auth?.authenticated) && (activeView === 'today' || activeView === 'backlog'), showError
+  );
+  const [calendarState, loadCalendar] = useViewData(getCalendar, activeView === 'calendar');
+  const [heldState, loadHeld] = useViewData(getHeldSubjects, activeView === 'held', showError);
 
   const refreshBacklogAndDashboard = useCallback(async () => {
     await Promise.all([loadDashboardOnly(), loadBacklog()]);
   }, [loadDashboardOnly, loadBacklog]);
 
-  const loadCalendar = useCallback(async () => {
-    const version = ++loadVersions.current.calendar;
-    setCalendarState((current) => ({ ...current, loading: true, error: null }));
-    try {
-      const days = await getCalendar();
-      if (version !== loadVersions.current.calendar) return;
-      commitWithMotion(() => setCalendarState({ days, error: null, loading: false }));
-    } catch (error) {
-      if (version !== loadVersions.current.calendar) return;
-      setCalendarState((current) => ({
-        ...current,
-        loading: false,
-        error: error instanceof Error ? error.message : String(error)
-      }));
-    }
-  }, []);
-
-  const loadHeld = useCallback(async () => {
-    const version = ++loadVersions.current.held;
-    setHeldState((current) => ({ ...current, loading: true, error: null }));
-    try {
-      const data = await getHeldSubjects();
-      if (version !== loadVersions.current.held) return;
-      commitWithMotion(() => setHeldState({ data, loading: false, error: null }));
-    } catch (error) {
-      if (version !== loadVersions.current.held) return;
-      const message = error instanceof Error ? error.message : String(error);
-      setHeldState((current) => ({ ...current, loading: false, error: message }));
-      showError(message);
-    }
-  }, [showError]);
-
   const refreshHeldAndPlanning = useCallback(async () => {
     await Promise.all([loadHeld(), refreshBacklogAndDashboard()]);
   }, [loadHeld, refreshBacklogAndDashboard]);
 
-  const refreshAnimeSearch = useCallback(async () => {
-    const keyword = submittedSearchKeyword.current;
-    if (!keyword || searchPending.current || searchActions.current.size) return;
-    const version = ++loadVersions.current.search;
-    try {
-      const results = await searchAnime(keyword);
-      if (version !== loadVersions.current.search) return;
-      commitWithMotion(() => setAnimeSearch((current) => ({ ...current, error: null, resultKeyword: keyword, results })));
-    } catch (error) {
-      if (version !== loadVersions.current.search) return;
-      const message = error instanceof Error ? error.message : String(error);
-      setAnimeSearch((current) => ({ ...current, error: message }));
-      showError(message);
-    }
-  }, [showError]);
+  const refreshAfterWatching = useCallback(async () => {
+    setSubjectRefreshVersion((version) => version + 1);
+    const view = activeViewRef.current;
+    if (view === 'calendar') await Promise.all([loadDashboardOnly(), loadCalendar()]);
+    else if (view === 'held') await refreshHeldAndPlanning();
+    else await refreshBacklogAndDashboard();
+  }, [loadCalendar, loadDashboardOnly, refreshBacklogAndDashboard, refreshHeldAndPlanning]);
+
+  const animeSearch = useAnimeSearch(acceptSyncStarted, refreshBacklogAndDashboard, showError);
+  const refreshAnimeSearch = animeSearch.refresh;
+
+  const refreshSyncStatus = useCallback(() => {
+    const requestVersion = ++syncRequestVersion.current;
+    void getSyncStatus()
+      .then((nextStatus) => {
+        if (syncRequestVersion.current !== requestVersion) return;
+        setSyncStatus(nextStatus);
+        setSyncFailure(nextStatus.state === 'error' ? nextStatus.error ?? '同步失败，请稍后再试。' : null);
+      })
+      .catch((error) => {
+        if (syncRequestVersion.current !== requestVersion) return;
+        setSyncFailure(error instanceof Error ? error.message : String(error));
+      });
+  }, []);
 
   useEffect(() => { void load(); }, [load]);
 
   useEffect(() => {
     if (!state.auth?.authenticated || typeof window.EventSource !== 'function') return;
-    const events = new EventSource('/api/events');
-    events.onmessage = (message) => {
+    let stopped = false;
+    let retry: number | undefined;
+    let delay = 1000;
+    let events: EventSource;
+    const onMessage = (message: MessageEvent<string>) => {
       let event: DashboardEvent;
       try {
         event = JSON.parse(message.data) as DashboardEvent;
@@ -254,10 +285,28 @@ export default function App() {
         return;
       }
       if (event.type === 'error') {
-        showError(event.error ?? '后台同步失败，请稍后重试。');
+        syncRequestVersion.current += 1;
+        if (event.syncStatus) setSyncStatus(event.syncStatus);
+        setSyncFailure(event.error ?? '后台同步失败，请稍后重试。');
+        setSyncNotice(null);
+        setDismissedLastError(null);
+        void refreshConnection();
         return;
       }
+      if (event.syncStatus) {
+        syncRequestVersion.current += 1;
+        setSyncStatus(event.syncStatus);
+        setSyncFailure(null);
+        setDismissedLastError(null);
+        setSyncNotice(syncCompletionNotice(event.syncStatus.result));
+        void refreshConnection();
+      }
+      refreshView(event);
+    };
+
+    function refreshView(event: DashboardEvent) {
       const view = activeViewRef.current;
+      if ((event.syncStatus || !event.scopes) && view === 'calendar') void loadDashboardOnly();
       if (event.scopes?.length && !eventMatchesView(event, view)) return;
       setSubjectRefreshVersion((version) => version + 1);
       if (view === 'calendar') {
@@ -277,50 +326,47 @@ export default function App() {
       } else {
         void loadDashboardOnly();
       }
+    }
+
+    function connect(reconnecting: boolean) {
+      events = new EventSource('/api/events');
+      events.onmessage = onMessage;
+      events.onopen = () => {
+        delay = 1000;
+        if (reconnecting) {
+          refreshSyncStatus();
+          refreshView({ type: 'data', subjectIds: [] });
+        }
+      };
+      events.onerror = () => {
+        // A service restart rotates the local cookie. EventSource stops on HTTP 403.
+        events.onerror = null;
+        events.close();
+        retry = window.setTimeout(async () => {
+          await refreshConnection();
+          if (!stopped) connect(true);
+        }, delay);
+        delay = Math.min(delay * 2, 30_000);
+      };
+    }
+    connect(false);
+    return () => {
+      stopped = true;
+      window.clearTimeout(retry);
+      events.close();
     };
-    return () => events.close();
-  }, [loadCalendar, loadDashboardOnly, refreshAnimeSearch, refreshBacklogAndDashboard, refreshHeldAndPlanning, showError, state.auth?.authenticated]);
+  }, [loadCalendar, loadDashboardOnly, refreshAnimeSearch, refreshBacklogAndDashboard, refreshHeldAndPlanning, refreshConnection, refreshSyncStatus, state.auth?.authenticated]);
 
   useEffect(() => {
     if (!state.auth?.authenticated || syncHandoffStarted.current) return;
     syncHandoffStarted.current = true;
-    const requestVersion = syncRequestVersion.current;
-    void getSyncStatus()
-      .then((nextStatus) => {
-        if (syncRequestVersion.current !== requestVersion) return;
-        setSyncStatus(nextStatus);
-        if (nextStatus.state === 'error') {
-          showError(`${nextStatus.error ?? '同步失败，请稍后再试。'} 可点击“立即同步”重试。`);
-        }
-      })
-      .catch((error) => {
-        if (syncRequestVersion.current !== requestVersion) return;
-        showError(error instanceof Error ? error.message : String(error));
-      });
-  }, [state.auth?.authenticated, showError]);
+    refreshSyncStatus();
+  }, [refreshSyncStatus, state.auth?.authenticated]);
 
   useEffect(() => {
     document.documentElement.scrollTop = 0;
     document.body.scrollTop = 0;
   }, [activeView]);
-
-  useEffect(() => {
-    if (
-      state.auth?.authenticated
-      && (activeView === 'today' || activeView === 'backlog')
-      && !backlogState.data
-      && !backlogState.loading
-      && !backlogState.error
-    ) void loadBacklog();
-  }, [activeView, backlogState.data, backlogState.error, backlogState.loading, loadBacklog, state.auth?.authenticated]);
-
-  useEffect(() => {
-    if (activeView === 'calendar' && !calendarState.days && !calendarState.loading && !calendarState.error) void loadCalendar();
-  }, [activeView, calendarState.days, calendarState.error, calendarState.loading, loadCalendar]);
-
-  useEffect(() => {
-    if (activeView === 'held' && !heldState.data && !heldState.loading && !heldState.error) void loadHeld();
-  }, [activeView, heldState.data, heldState.error, heldState.loading, loadHeld]);
 
   useEffect(() => {
     if (!isSyncing) return;
@@ -334,15 +380,13 @@ export default function App() {
           if (syncRequestVersion.current !== requestVersion) return;
           setSyncStatus(nextStatus);
           if (nextStatus.state === 'running') return;
+          await refreshConnection();
+          if (syncRequestVersion.current !== requestVersion) return;
           const syncError = nextStatus.state === 'error'
             ? nextStatus.error ?? '同步失败，请稍后再试。'
             : null;
           if (!syncError) {
-            const result = nextStatus.result;
-            const noChanges = result?.changedSubjectIds?.length === 0 && !result.subjectsFailed;
-            setSyncNotice(noChanges ? null : result
-              ? `同步完成：${result.subjectsSynced} 部番剧，${result.episodesSynced} 集分集${result.subjectsFailed ? `；${result.subjectsFailed} 部保留旧缓存` : ''}`
-              : '同步完成');
+            setSyncNotice(syncCompletionNotice(nextStatus.result));
           }
           setCollectionRefreshVersion((version) => version + 1);
           const view = activeViewRef.current;
@@ -353,19 +397,21 @@ export default function App() {
             if (view === 'calendar') await loadCalendar();
           }
           if (view === 'backlog') await refreshAnimeSearch();
-          if (syncError) showError(syncError);
+          if (syncRequestVersion.current !== requestVersion) return;
+          setSyncFailure(syncError);
+          setDismissedLastError(null);
         })
         .catch((error) => {
-          if (syncRequestVersion.current === requestVersion) showError(error instanceof Error ? error.message : String(error));
+          if (syncRequestVersion.current === requestVersion) setSyncFailure(error instanceof Error ? error.message : String(error));
         })
         .finally(() => {
           polling = false;
         });
     }, 1_000);
     return () => window.clearInterval(interval);
-  }, [isSyncing, load, loadCalendar, refreshAnimeSearch, refreshBacklogAndDashboard, refreshHeldAndPlanning, showError]);
+  }, [isSyncing, load, loadCalendar, refreshAnimeSearch, refreshBacklogAndDashboard, refreshHeldAndPlanning, refreshConnection]);
 
-  async function runAction(name: PendingAction, action: () => Promise<unknown>) {
+  async function runAction(name: PendingAuthAction, action: () => Promise<unknown>) {
     setPendingAction(name);
     try {
       await action();
@@ -377,117 +423,12 @@ export default function App() {
     }
   }
 
-  async function runAnimeSearch(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const keyword = animeSearch.keyword.trim();
-    if (pendingAction === 'search' && submittedSearchKeyword.current === keyword) return;
-    const version = ++loadVersions.current.search;
-    submittedSearchKeyword.current = keyword;
-    if (!keyword) {
-      searchPending.current = false;
-      setPendingAction(null);
-      setAnimeSearch((current) => ({ ...current, error: null, resultKeyword: null, results: [] }));
-      return;
-    }
-    searchPending.current = true;
-    setPendingAction('search');
-    setAnimeSearch((current) => ({ ...current, error: null }));
-    try {
-      const results = await searchAnime(keyword);
-      if (version !== loadVersions.current.search) return;
-      commitWithMotion(() => setAnimeSearch((current) => ({ ...current, error: null, resultKeyword: keyword, results })));
-    } catch (error) {
-      if (version !== loadVersions.current.search) return;
-      setAnimeSearch((current) => ({
-        ...current,
-        resultKeyword: keyword,
-        error: error instanceof Error ? error.message : String(error),
-        results: []
-      }));
-    } finally {
-      if (version === loadVersions.current.search) {
-        searchPending.current = false;
-        setPendingAction(null);
-      }
-    }
-  }
-
-  async function runAnimeCollectionAction(result: AnimeSearchResult, destination: SearchDestination) {
-    if (searchPending.current || searchActions.current.has(result.id)) return;
-    if (destination === 'backlog' && !result.watchAction) return;
-    if (destination === 'wishlist' && !result.wishlistAction) return;
-    searchActions.current.add(result.id);
-    setPendingSearchIds(new Set(searchActions.current));
-    const keyword = submittedSearchKeyword.current;
-    loadVersions.current.search += 1;
-    const optimisticResult: AnimeSearchResult = destination === 'backlog'
-      ? {
-          ...result,
-          collectionType: 3,
-          watchAction: null,
-          watchActionLabel: '已在看',
-          wishlistAction: null,
-          wishlistActionLabel: '已在看'
-        }
-      : {
-          ...result,
-          collectionType: 1,
-          watchAction: null,
-          wishlistAction: null,
-          wishlistActionLabel: '已在想看'
-        };
-    commitWithMotion(() => setAnimeSearch((current) => ({
-      ...current,
-      error: null,
-      results: current.results.map((item) => item.id === result.id ? optimisticResult : item)
-    })));
-
-    try {
-      let backgroundStatus: SyncStatus | null = null;
-      if (destination === 'wishlist') {
-        backgroundStatus = await addSubjectToWishlist(result.id);
-        setAnimeSearch((current) => ({
-          ...current,
-          results: current.results.map((item) => item.id === result.id
-            ? {
-                ...item,
-                watchAction: result.watchAction === 'add' ? 'start' : result.watchAction,
-                watchActionLabel: result.watchAction === 'add' ? '加入补番' : result.watchActionLabel
-              }
-            : item)
-        }));
-      } else {
-        if (result.watchAction === 'add') backgroundStatus = await addSubjectToWatching(result.id);
-        if (result.watchAction === 'start') backgroundStatus = await startSubject(result.id);
-        if (result.watchAction === 'resume') await resumeHeldSubject(result.id);
-      }
-      if (backgroundStatus) {
-        acceptSyncStarted(backgroundStatus);
-        return;
-      }
-      await refreshBacklogAndDashboard();
-    } catch (error) {
-      if (keyword === submittedSearchKeyword.current) {
-        setAnimeSearch((current) => ({
-          ...current,
-          error: error instanceof Error ? error.message : String(error),
-          results: current.results.map((item) => item.id === result.id ? result : item)
-        }));
-      } else showError(error instanceof Error ? error.message : String(error));
-    } finally {
-      searchActions.current.delete(result.id);
-      setPendingSearchIds(new Set(searchActions.current));
-    }
-  }
-
-  async function saveOAuthSettings(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    await runAction('oauth', () => saveOAuthConfig(oauthForm.clientId, oauthForm.clientSecret));
-  }
-
   async function connectPersonalToken(accessToken: string) {
     if (isPending) return;
-    await runAction('token', () => savePersonalAccessToken(accessToken));
+    await runAction('token', async () => {
+      await savePersonalAccessToken(accessToken);
+      setConnectionOpen(false);
+    });
   }
 
   async function startManualSync(full = false) {
@@ -496,12 +437,14 @@ export default function App() {
     setSyncStarting(true);
     const requestVersion = ++syncRequestVersion.current;
     setSyncNotice(null);
+    setSyncFailure(null);
+    setDismissedLastError(null);
     setState((current) => ({ ...current, error: null }));
     try {
       const status = await (full ? startFullSync() : startSync());
       if (syncRequestVersion.current === requestVersion) setSyncStatus(status);
     } catch (error) {
-      showError(error instanceof Error ? error.message : String(error));
+      setSyncFailure(error instanceof Error ? error.message : String(error));
     } finally {
       syncStartingRef.current = false;
       setSyncStarting(false);
@@ -531,10 +474,8 @@ export default function App() {
         auth={state.auth}
         error={state.error}
         disabled={isPending}
-        oauthForm={oauthForm}
-        setOauthForm={setOauthForm}
         pendingAction={pendingAction}
-        onSaveOAuth={saveOAuthSettings}
+        onSaveOAuth={(clientId, clientSecret) => runAction('oauth', () => saveOAuthConfig(clientId, clientSecret))}
         onSaveToken={connectPersonalToken}
       />
     );
@@ -542,13 +483,13 @@ export default function App() {
 
   const pendingEpisodes = state.dashboard?.pendingEpisodes ?? [];
   const subjects = state.dashboard?.subjects ?? [];
-  const accountLabel = state.auth?.authenticated ? state.auth.nickname || state.auth.username : '未连接';
+  const accountLabel = state.auth.nickname || state.auth.username || 'Bangumi';
   const syncTime = formatDateTime(state.dashboard?.lastSyncAt ?? state.auth?.lastSyncAt ?? null);
   const secondaryViewLabel = secondaryViewLabels[activeView];
 
   function selectView(view: ActiveView) {
     if (activeView !== view) {
-      if (view === 'calendar' && calendarState.days) void loadCalendar();
+      if (view === 'calendar' && calendarState.data) void loadCalendar();
       if (view === 'held' && heldState.data) void loadHeld();
       if ((view === 'today' || view === 'backlog') && backlogState.data) void refreshBacklogAndDashboard();
       if (view === 'backlog') void refreshAnimeSearch();
@@ -560,42 +501,54 @@ export default function App() {
     setMoreOpen(false);
   }
 
-  return (
-    <main className="app-shell hallmark-workbench layout-refresh">
-        <header className="topbar">
-          <div className="brand-lockup">
-            <span className="brand-mark" aria-hidden="true"><ListVideo /></span>
-            <div><p>Bangumi Watch Planner</p><strong>{accountLabel}</strong></div>
-          </div>
-          <div className="topbar-stats" aria-live="polite">
-            <span><MotionValue value={pendingEpisodes.length}>{pendingEpisodes.length} 集新番待看</MotionValue></span>
-            <span><MotionValue value={subjects.length}>{subjects.length} 部追番</MotionValue></span>
-          </div>
-          <div className="topbar-actions">
-            <div className="sync-stamp"><span>上次同步</span><time dateTime={state.dashboard?.lastSyncAt ?? state.auth?.lastSyncAt ?? undefined}>{syncTime}</time></div>
-            <button
-              type="button"
-              onClick={() => void startManualSync()}
-              disabled={isSyncing || syncStarting || !state.auth?.authenticated}
-              aria-busy={isSyncing || syncStarting}
-            >
-              {isSyncing
-                ? syncStatus.totalSubjects > 0
-                  ? `同步中 ${syncStatus.processedSubjects}/${syncStatus.totalSubjects}`
-                  : '同步中'
-                : syncStarting ? '正在连接' : '立即同步'}
-            </button>
-          </div>
-        </header>
+  const syncLabel = isSyncing
+    ? syncStatus.totalSubjects > 0
+      ? `同步中 ${syncStatus.processedSubjects}/${syncStatus.totalSubjects}`
+      : '同步中'
+    : syncStarting ? '正在连接' : '立即同步';
 
-      <aside className="app-sidebar" aria-label="应用导航">
-        <div className="rail-brand" aria-hidden="true"><ListVideo /><span>Bangumi Planner</span></div>
-        <div className={`page-tabs${moreOpen ? ' more-open' : ''}`} role="tablist" aria-label="视图" onKeyDown={(event) => {
-          if (event.key === 'Escape' && moreOpen) {
-            setMoreOpen(false);
-            moreButtonRef.current?.focus();
-          }
-        }}>
+  return (
+    <MediaProvider onWatched={refreshAfterWatching}>
+    <main className="app-shell hallmark-workbench layout-refresh">
+      <header className="topbar">
+        <button type="button" className="brand-lockup" aria-label="Bangumi Watch Planner 首页" onClick={() => selectView('today')}>
+          <span className="brand-mark" aria-hidden="true"><ListVideo /></span>
+          <strong>Bangumi <span>Watch Planner</span></strong>
+        </button>
+        <div className="topbar-actions">
+          <button ref={searchButton} type="button" className="search-trigger" aria-label="搜索番剧" aria-keyshortcuts="/" aria-haspopup="dialog" onClick={() => setSearchOpen(true)}>
+            <Search size={18} aria-hidden="true" /><span>搜索番剧</span><kbd>/</kbd>
+          </button>
+          <span className="toolbar-divider" />
+          <button type="button" className="theme-trigger" aria-label="切换明暗主题" title={dark ? '使用浅色主题' : '使用深色主题'} aria-pressed={dark} onClick={toggleTheme}>
+            {dark ? <Sun size={20} aria-hidden="true" /> : <Moon size={20} aria-hidden="true" />}
+          </button>
+          <button type="button" className="sync-trigger" onClick={() => void startManualSync()} disabled={isSyncing || syncStarting}
+            aria-busy={isSyncing || syncStarting} aria-label={syncLabel} title={`${syncLabel} · 上次同步 ${syncTime}`}>
+            {!isSyncing && !syncStarting && <RefreshCw size={16} aria-hidden="true" />}<span>{syncLabel}</span>
+          </button>
+          <button className="account-connection" type="button" aria-label="Bangumi 连接设置" title={accountLabel}
+            aria-expanded={connectionOpen} aria-controls="bangumi-connection" onClick={() => setConnectionOpen((open) => !open)}>
+            <span>{Array.from(accountLabel.trim())[0]?.toUpperCase() || 'B'}</span>
+          </button>
+        </div>
+      </header>
+      {searchOpen ? (
+        <dialog className="planner-search" ref={searchDialog} aria-label="搜索番剧"
+          onCancel={closeSearch} onClick={(event) => { if (event.target === event.currentTarget) closeSearch(); }}>
+          <div className="planner-search-body">
+            <button type="button" aria-label="关闭搜索" className="notice-close" onClick={closeSearch}><X size={18} /></button>
+            <AnimeSearchPanel disabled={isPending} model={animeSearch} />
+          </div>
+        </dialog>
+      ) : null}
+      <aside className="app-sidebar" aria-label="应用导航" onKeyDown={(event) => {
+        if (event.key === 'Escape' && moreOpen) {
+          setMoreOpen(false);
+          moreButtonRef.current?.focus();
+        }
+      }}>
+        <div className={`page-tabs${moreOpen ? ' more-open' : ''}`} role="tablist" aria-label="视图">
           <Tab icon={CalendarCheck2} active={activeView === 'today'} onClick={() => selectView('today')}>今日</Tab>
           <Tab icon={TvMinimalPlay} active={activeView === 'watching'} onClick={() => selectView('watching')}>追番</Tab>
           <Tab icon={LibraryBig} active={activeView === 'backlog'} onClick={() => selectView('backlog')}>补番</Tab>
@@ -607,8 +560,7 @@ export default function App() {
         <button ref={moreButtonRef} className="mobile-more" type="button" aria-expanded={moreOpen} aria-current={secondaryViewLabel ? 'page' : undefined} aria-label="更多页面" onClick={() => setMoreOpen(!moreOpen)}><MoreHorizontal aria-hidden="true" /><span>{secondaryViewLabel ?? '更多'}</span></button>
 
         <footer className="app-footer">
-          <span>Bangumi Planner</span>
-          <span>2026</span>
+          <MediaLibraryButton onClick={() => setMoreOpen(false)} />
         </footer>
       </aside>
 
@@ -617,10 +569,27 @@ export default function App() {
           <span>{state.error}</span>
           <button type="button" className="notice-close" aria-label="关闭错误提示" title="关闭错误提示" onClick={() => setState((current) => ({ ...current, error: null }))}><X size={16} /></button>
         </div> : null}
-        {syncNotice ? <div className="notice" role="status">{syncNotice}</div> : null}
-        {state.dashboard?.lastError && state.dashboard.lastError !== dismissedLastError ? <div className="notice warning notice-dismissible">
-          <span>同步错误：{state.dashboard.lastError}</span>
-          <button type="button" className="notice-close" aria-label="关闭同步错误" title="关闭同步错误" onClick={() => setDismissedLastError(state.dashboard?.lastError ?? null)}><X size={16} /></button>
+        {retryingCloud
+          ? <div className="notice" role="status" title={visibleSyncError ?? undefined}>
+            {pendingWrites > 0 ? `${pendingWrites} 项操作已保存到本机。` : '可继续记录观看进度。'}Bangumi 暂时无法同步，后台会自动重试。
+          </div>
+          : pendingWrites > 0
+          ? <div className="notice" role="status">{pendingWrites} 项操作已保存到本机，等待同步到 Bangumi。无需重复操作。</div>
+          : syncNotice ? <div className="notice" role="status">{syncNotice}</div> : null}
+        {connectionOpen ? <section ref={connectionPanel} id="bangumi-connection" className="panel connection-panel" aria-label="Bangumi 连接">
+          <div className="panel-title compact"><h2>Bangumi 连接</h2><button type="button" className="notice-close" aria-label="关闭连接设置" onClick={() => setConnectionOpen(false)}><X size={16} /></button></div>
+          <div className="connection-stats">
+            <strong>{accountLabel}</strong>
+            <span><MotionValue value={subjects.length}>{subjects.length} 部追番</MotionValue></span>
+            {activeView !== 'today' && <span><MotionValue value={pendingEpisodes.length}>{pendingEpisodes.length} 集新番待看</MotionValue></span>}
+            <span>上次同步 <time dateTime={state.dashboard?.lastSyncAt ?? state.auth.lastSyncAt ?? undefined}>{syncTime}</time></span>
+          </div>
+          <p>{state.auth.reauthorizationRequired ? '授权需要更新。在此重新连接即可，无需远程桌面。' : state.auth.authMode === 'personal' ? '个人令牌到期后，可在此更换。' : 'OAuth 由后台自动续期，也可在此改用个人令牌。'}</p>
+          <PersonalTokenForm disabled={isPending} pending={pendingAction === 'token'} onSave={connectPersonalToken} />
+        </section> : null}
+        {!retryingCloud && visibleSyncError && visibleSyncError !== dismissedLastError ? <div className="notice warning notice-dismissible" role="alert">
+          <span>同步错误：{visibleSyncError}</span>
+          <button type="button" className="notice-close" aria-label="关闭同步错误" title="关闭同步错误" onClick={() => setDismissedLastError(visibleSyncError)}><X size={16} /></button>
         </div> : null}
         <div key={activeView} className="view-motion" data-view={activeView}>
           {activeView === 'today' ? (
@@ -684,16 +653,7 @@ export default function App() {
               )}
               <details className="add-anime-details" open>
                 <summary>添加动画 <span>搜索 Bangumi 全站</span><ChevronDown size={16} aria-hidden="true" /></summary>
-                <AnimeSearchPanel
-                  authenticated={Boolean(state.auth?.authenticated)}
-                  disabled={isPending}
-                  search={animeSearch}
-                  setSearch={setAnimeSearch}
-                  pendingAction={pendingAction}
-                  pendingIds={pendingSearchIds}
-                  onSearch={runAnimeSearch}
-                  onAction={runAnimeCollectionAction}
-                />
+                {!searchOpen && <AnimeSearchPanel disabled={isPending} model={animeSearch} />}
               </details>
             </>
           ) : null}
@@ -730,7 +690,7 @@ export default function App() {
             )
           ) : null}
           {activeView === 'calendar' ? (
-            <CalendarView state={calendarState} onRetry={loadCalendar} onError={showError} />
+            <CalendarView state={{ days: calendarState.data, loading: calendarState.loading, error: calendarState.error }} onRetry={loadCalendar} onError={showError} />
           ) : null}
         </div>
 
@@ -753,6 +713,7 @@ export default function App() {
 
       </div>
     </main>
+    </MediaProvider>
   );
 }
 
@@ -768,210 +729,6 @@ function Tab({ buttonRef, icon: Icon, active, onClick, children }: {
       <span className="tab-mark" aria-hidden="true"><Icon /></span>
       <span className="tab-label">{children}</span>
     </button>
-  );
-}
-
-type SearchState = { error: string | null; keyword: string; resultKeyword: string | null; results: AnimeSearchResult[] };
-
-function BangumiLoading({ error, onRetry }: { error: string | null; onRetry(): Promise<void> }) {
-  return (
-    <main className="bangumi-login-shell">
-      <section className="panel bangumi-login-card" aria-label="正在连接">
-        <span className="bangumi-login-mark" aria-hidden="true">番</span>
-        <div>
-          <span className="panel-eyebrow">Bangumi Watch Planner</span>
-          <h1>{error ? '无法连接' : '正在连接'}</h1>
-          <p>{error || '正在检查 Bangumi 登录状态。'}</p>
-        </div>
-        {error ? <button type="button" onClick={() => void onRetry()}>重试</button> : null}
-      </section>
-    </main>
-  );
-}
-
-function BangumiLogin({
-  auth,
-  error,
-  disabled,
-  oauthForm,
-  setOauthForm,
-  pendingAction,
-  onSaveOAuth,
-  onSaveToken
-}: {
-  auth: AuthStatus;
-  error: string | null;
-  disabled: boolean;
-  oauthForm: { clientId: string; clientSecret: string };
-  setOauthForm: React.Dispatch<React.SetStateAction<{ clientId: string; clientSecret: string }>>;
-  pendingAction: PendingAction | null;
-  onSaveOAuth(event: React.FormEvent<HTMLFormElement>): Promise<void>;
-  onSaveToken(accessToken: string): Promise<void>;
-}) {
-  const [personalToken, setPersonalToken] = useState('');
-  return (
-    <main className="bangumi-login-shell">
-      <section className="panel bangumi-login-card" aria-label="Bangumi 登录">
-        <header className="bangumi-login-header">
-          <span className="bangumi-login-mark" aria-hidden="true">番</span>
-          <div>
-            <span className="panel-eyebrow">Bangumi Watch Planner</span>
-            <h1>连接 Bangumi</h1>
-          </div>
-        </header>
-        <p className="bangumi-login-description">
-          获取个人令牌，粘贴后即可连接。
-        </p>
-        {error ? <p className="search-error" role="alert">{error}</p> : null}
-        <a href="https://next.bgm.tv/demo/access-token" target="_blank" rel="noreferrer">获取个人令牌</a>
-        <form className="oauth-form" onSubmit={(event) => {
-          event.preventDefault();
-          if (disabled || !personalToken.trim()) return;
-          const accessToken = personalToken.trim();
-          setPersonalToken('');
-          void onSaveToken(accessToken);
-        }}>
-          <label>
-            <span>个人令牌</span>
-            <input type="password" autoComplete="off" placeholder="粘贴 Access Token" value={personalToken}
-              disabled={disabled} onChange={(event) => setPersonalToken(event.target.value)} />
-          </label>
-          <button type="submit" disabled={disabled || !personalToken.trim()} aria-busy={pendingAction === 'token'}>
-            {pendingAction === 'token' ? '正在连接' : '连接'}
-          </button>
-        </form>
-        <details className="bangumi-login-options">
-          <summary>使用 OAuth 登录</summary>
-          {auth.configured === false ? (
-          <>
-            <div className="oauth-guide">
-              <a href="https://bgm.tv/dev" target="_blank" rel="noreferrer">打开 Bangumi 开发者平台</a>
-              <p>创建应用时把回调地址填为：</p>
-              <code>{auth.callbackUrl ?? 'http://127.0.0.1:3777/auth/callback'}</code>
-            </div>
-            <form className="oauth-form" onSubmit={(event) => void onSaveOAuth(event)}>
-              <label>
-                <span>Bangumi App ID</span>
-                <input
-                  value={oauthForm.clientId}
-                  onChange={(event) => setOauthForm((current) => ({ ...current, clientId: event.target.value }))}
-                  placeholder="App ID"
-                  autoComplete="off"
-                  disabled={disabled}
-                />
-              </label>
-              <label>
-                <span>Bangumi App Secret</span>
-                <input
-                  value={oauthForm.clientSecret}
-                  onChange={(event) => setOauthForm((current) => ({ ...current, clientSecret: event.target.value }))}
-                  placeholder="App Secret"
-                  type="password"
-                  autoComplete="off"
-                  disabled={disabled}
-                />
-              </label>
-              <button
-                type="submit"
-                disabled={disabled || !oauthForm.clientId.trim() || !oauthForm.clientSecret.trim()}
-                aria-busy={pendingAction === 'oauth'}
-              >
-                {pendingAction === 'oauth' ? '保存中' : '保存 OAuth 配置'}
-              </button>
-            </form>
-          </>
-        ) : (
-          <a className="button-link bangumi-login-action" href="/auth/login">使用 Bangumi 登录</a>
-          )}
-        </details>
-      </section>
-    </main>
-  );
-}
-
-function AnimeSearchPanel({
-  authenticated,
-  disabled,
-  search,
-  setSearch,
-  pendingAction,
-  pendingIds,
-  onSearch,
-  onAction
-}: {
-  authenticated: boolean;
-  disabled: boolean;
-  search: SearchState;
-  setSearch: React.Dispatch<React.SetStateAction<SearchState>>;
-  pendingAction: PendingAction | null;
-  pendingIds: Set<number>;
-  onSearch(event: React.FormEvent<HTMLFormElement>): Promise<void>;
-  onAction(result: AnimeSearchResult, destination: SearchDestination): Promise<void>;
-}) {
-  return (
-    <section className="panel anime-search-panel" aria-label="添加动画">
-      <div className="panel-title compact">
-        <div><span className="panel-eyebrow">Bangumi 全站</span><h2>搜索动画</h2></div>
-        <strong><MotionValue value={search.results.length}>{search.results.length > 0 ? `${search.results.length} 个结果` : '全部动画'}</MotionValue></strong>
-      </div>
-      <div className="add-subject">
-        <form className="anime-search-form" onSubmit={(event) => void onSearch(event)}>
-          <label>
-            <span>搜索动画</span>
-            <input
-              value={search.keyword}
-              onChange={(event) => setSearch((current) => ({ ...current, keyword: event.target.value }))}
-              placeholder="番名、中文名或原名"
-              disabled={!authenticated || disabled}
-            />
-          </label>
-          <button
-            type="submit"
-            disabled={!authenticated || disabled || pendingAction === 'search' || !search.keyword.trim()}
-            aria-busy={pendingAction === 'search'}
-          >
-            {pendingAction === 'search' ? '搜索中' : '搜索'}
-          </button>
-        </form>
-        {search.error ? <p className="search-error" role="alert">{search.error}</p> : null}
-        {!search.error && pendingAction !== 'search' && search.resultKeyword !== null && search.results.length === 0 ? (
-          <p className="empty" role="status">没有找到“{search.resultKeyword}”，试试其他名称。</p>
-        ) : null}
-        {search.results.length > 0 ? (
-          <div className="search-results">
-            {search.results.map((result, index) => (
-              <article key={result.id} className="search-result motion-item" style={motionStyle(index, `search-result-${result.id}`)}>
-                <a href={result.url} target="_blank" rel="noreferrer">
-                  <CoverImage src={result.image} fallback={result.nameCn || result.name} />
-                </a>
-                <div>
-                  <strong>{displaySubjectName(result.name, result.nameCn)}</strong>
-                  <p>{result.eps ? `${result.eps} 集` : '总集数未知'}</p>
-                </div>
-                <div className="search-result-actions">
-                  <button
-                    type="button"
-                    onClick={() => void onAction(result, 'backlog')}
-                    disabled={!result.watchAction || disabled || pendingAction === 'search' || pendingIds.has(result.id)}
-                    aria-busy={pendingIds.has(result.id)}
-                  >
-                    {result.watchActionLabel}
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => void onAction(result, 'wishlist')}
-                    disabled={!result.wishlistAction || disabled || pendingAction === 'search' || pendingIds.has(result.id)}
-                  >
-                    {result.wishlistActionLabel}
-                  </button>
-                </div>
-              </article>
-            ))}
-          </div>
-        ) : null}
-      </div>
-    </section>
   );
 }
 
@@ -1015,6 +772,11 @@ function SettingsPanel({ auth, diagnostics, disabled, onFullSync }: {
       </div>
     </section>
   );
+}
+
+function syncCompletionNotice(result: SyncStatus['result']): string | null {
+  if (result?.subjectsFailed || result?.changedSubjectIds?.length === 0) return null;
+  return result ? `同步完成：${result.subjectsSynced} 部番剧，${result.episodesSynced} 集分集` : '同步完成';
 }
 
 function formatSyncDiagnostic(diagnostic: SyncDiagnostics['incremental'] | undefined): string {

@@ -1,8 +1,7 @@
 # Design - Bangumi Watch Planner
 
-A locked design system for this local planning app. All five views share this
-system; future visual changes should amend this file before adding page-specific
-overrides.
+All seven views share this design system. Update it before adding
+page-specific overrides.
 
 ## Genre
 
@@ -11,8 +10,8 @@ science-fiction chrome, or decorative character art.
 
 ## Macrostructure
 
-- App views: Workbench with a sticky N3 side rail on desktop and compact top
-  navigation on mobile.
+- Desktop uses a fixed side rail for all seven views. The mobile bottom bar
+  shows 今日, 追番 and 补番, with 搁置, 想看, 下季新番 and 每日放送 under 更多.
 - Content rhythm: summary band, task surface, then dense working lists.
 - Footer: Ft2 inline rule inside the desktop rail.
 
@@ -79,3 +78,15 @@ compact icon rail, 8px card radius, and true anime imagery. Operational UI uses
 short feedback animations, equal action baselines, and progressive disclosure.
 Progress expands inline with motion, never a modal. Preserve direct episode-grid
 clicks; do not add batch recording controls. Backlog has no daily tasks or deadlines.
+
+## 2026-12-15 · 今日与追番交互
+
+沿用七页导航、樱色与浅蓝、明暗主题和现有分集规则。
+
+1. **今日追番**　标题旁保留日期和一处待看总数。卡片左下角突出集号，日期与时间放在第二行。已看、明天再看、忽略依次排列，只有点中的按钮显示处理中。按钮高度至少 44px，放大文字后空间不足时允许换行。
+2. **接着看**　保留全部补番与番名外链，在每部作品下增加查看集数。原位展开同一套分集格，打开时不改进度。点本篇记录到该集，点已看格只撤销该集，特别篇单集处理。
+3. **追番**　查看集数与 RSS 订阅并排显示，用展开状态区分当前区域。刷新条目保留未保存的筛选词。仍需长按 1.5 秒才能抛弃作品。
+4. **小窗口**　手机把同步按钮固定在标题右侧，上次同步与追番数放在下一行。低高度桌面收起侧栏装饰，七个入口可滚动到达。
+
+验收时比较 320px 和 390px 手机、1024×480 短窗口与常规桌面。
+检查长标题、文字放大、键盘焦点、深色、减少动效、加载失败与重复点击。

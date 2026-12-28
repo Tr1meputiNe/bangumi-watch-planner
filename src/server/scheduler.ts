@@ -10,6 +10,7 @@ type SchedulerDeps = {
   repository: Repository;
   notifier: Notifier;
   cronExpression: string;
+  pollRss?: () => Promise<void>;
   notificationsEnabled: () => Promise<boolean>;
   clock?: () => Date;
 };
@@ -23,11 +24,26 @@ export function startScheduler(deps: SchedulerDeps): { stop(): void } {
     { timezone: 'Asia/Shanghai' }
   );
 
+  const pollRss = deps.pollRss;
+  const rssTask = pollRss ? cron.schedule('*/5 * * * *', pollRss, { noOverlap: true }) : undefined;
+  const recoveryTask = cron.schedule('*/10 * * * *', () => recoverSync(deps).catch(() => undefined), { noOverlap: true });
+
   return {
     stop() {
       task.stop();
+      rssTask?.stop();
+      recoveryTask.stop();
     }
   };
+}
+
+async function recoverSync({ repository, dashboard, clock }: SchedulerDeps): Promise<void> {
+  if (await repository.getSetting('sync_retry_pending') !== 'true') return;
+  const { state, completedAt } = dashboard.getSyncStatus();
+  // An open page already triggers a check every minute.
+  const now = clock?.().getTime() ?? Date.now();
+  if (state === 'running' || (completedAt && now - Date.parse(completedAt) < 120_000)) return;
+  await dashboard.syncNow('incremental');
 }
 
 export async function runReminderCheck(deps: Omit<SchedulerDeps, 'cronExpression'>): Promise<void> {

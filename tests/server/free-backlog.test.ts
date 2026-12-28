@@ -4,10 +4,12 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRepository, type Repository } from '../../src/server/db.js';
 import { createDashboardService } from '../../src/server/dashboard.js';
+import { BangumiApiError } from '../../src/server/bangumi-client.js';
 import { syncAnimeCollections } from '../../src/server/sync.js';
 import type { BangumiClient, EpisodeRow, OAuthManager, SubjectWrite } from '../../src/server/types.js';
 
 const watchedAt = '2026-11-05T12:00:00.000Z';
+const rejectWatch = async () => { throw new BangumiApiError('Bangumi API 403', 403); };
 const auth = { getAuthStatus: async () => ({ authenticated: true, username: 'test', nickname: null, lastSyncAt: null }) } as OAuthManager;
 
 describe('free backlog', () => {
@@ -40,6 +42,8 @@ describe('free backlog', () => {
 
     expect(data.recent?.map((item) => item.id)).toEqual([7, 6, 5, 4, 3, 2]);
     expect(data.active.map((item) => item.id)).toContain(10);
+    expect(data.held.map((item) => item.id)).toEqual([9]);
+    expect(data.completed.map((item) => item.id)).toEqual([8]);
     expect(data.todayTasks).toEqual([]);
     expect(data.futureDays).toEqual([]);
     expect(data.estimatedCompletionDate).toBeNull();
@@ -50,7 +54,7 @@ describe('free backlog', () => {
     await repository.replaceSubjectEpisodes(1, [episode(1)]);
     const service = createDashboardService({
       auth, client: client(),
-      repository: { ...repository, enqueueOperation: undefined } as unknown as Repository,
+      repository: { ...repository, enqueueOperation: undefined },
       clock: () => new Date(watchedAt)
     });
 
@@ -72,7 +76,7 @@ describe('free backlog', () => {
     await repository.replaceSubjectEpisodes(1, [episode(1)]);
     const service = createDashboardService({
       auth, client: client({ markEpisodesWatched: async () => { throw new Error('offline'); } }),
-      repository: { ...repository, enqueueOperation: undefined } as unknown as Repository,
+      repository: { ...repository, enqueueOperation: undefined },
       clock: () => new Date(watchedAt)
     });
 
@@ -93,10 +97,10 @@ describe('free backlog', () => {
         subject: { id: 1, collectionType: 3, plannerMode: 'backlog', completedAt: null, lastWatchedAt: originalTime },
         episodes: [{ id: 10, collectionType: 0 }]
       }),
-      retryUntil: '2026-11-04T00:00:00.000Z'
+      retryUntil: '2026-11-06T00:00:00.000Z'
     });
 
-    createDashboardService({ auth, client: client(), repository, clock: () => new Date(watchedAt) });
+    createDashboardService({ auth, client: client({ markEpisodesWatched: rejectWatch }), repository, clock: () => new Date(watchedAt) }).resumePendingOperations();
 
     await vi.waitFor(async () => expect((await repository.getSubject(1))?.lastWatchedAt).toBe(originalTime));
     expect((await repository.getEpisode(10))?.collectionType).toBe(0);
@@ -128,9 +132,9 @@ describe('free backlog', () => {
       rollback: JSON.stringify({
         subject: { id: 1, collectionType: 3, plannerMode: 'backlog', completedAt: null, lastWatchedAt: null },
         episodes: [{ id: 10, collectionType: 0 }]
-      }), retryUntil: '2026-11-04T00:00:00.000Z'
+      }), retryUntil: '2026-11-06T00:00:00.000Z'
     });
-    createDashboardService({ auth, client: client(), repository, clock: () => new Date(watchedAt) });
+    createDashboardService({ auth, client: client({ markEpisodesWatched: rejectWatch }), repository, clock: () => new Date(watchedAt) }).resumePendingOperations();
 
     await vi.waitFor(async () => expect(await repository.countPendingOperations()).toBe(0));
 
@@ -254,7 +258,7 @@ describe('free backlog', () => {
     });
     await vi.waitFor(() => expect(getSubjectEpisodes).toHaveBeenCalledOnce());
     const service = createDashboardService({
-      auth, client: client(), repository: { ...repository, enqueueOperation: undefined } as unknown as Repository,
+      auth, client: client(), repository: { ...repository, enqueueOperation: undefined },
       clock: () => new Date(watchedAt)
     });
     await service.markEpisodeWatched(10);
@@ -304,6 +308,6 @@ function remoteProgressClient(
     getSubjectEpisodes: async () => ({ total: episodes().length, data: episodes().map((item) => ({
       type: item.watched ? 2 : 0, updated_at: item.timestamp,
       episode: { id: item.number * 10, type: 0, sort: item.number, ep: item.number, name: '', airdate: '2020-01-01' }
-    })) }) as unknown as BangumiClient['getSubjectEpisodes']
+    })) })
   });
 }
