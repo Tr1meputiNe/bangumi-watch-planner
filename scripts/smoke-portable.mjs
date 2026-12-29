@@ -99,7 +99,7 @@ async function checkWindowsLauncher(html) {
     const result = spawnSync('cmd.exe', ['/d', '/c', 'verify.cmd'], { cwd: temporary, encoding: 'utf8', timeout: 15000 });
     if (result.error) throw result.error;
     if (result.status !== (stale ? 1 : 0) || result.stdout.includes('OPEN_PLANNER') === stale) {
-      throw new Error('Windows launcher failed to distinguish matching and stale packages');
+      throw new Error(`Windows launcher mismatch (stale=${stale}, exit=${result.status}): ${result.stdout} ${result.stderr}`);
     }
   }
   console.log('Windows CMD accepted this build and refused an in-place replacement');

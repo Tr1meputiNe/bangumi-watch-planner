@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -127,37 +128,54 @@ const windowsLauncher = new URL('../../packaging/windows/Start Bangumi Watch Pla
 
 it('checks Windows service identity and build before either starting or opening the planner', async () => {
   const cmd = await readFile(windowsLauncher, 'utf8');
-  expect(cmd).toContain("Get-FileHash -LiteralPath 'dist\\client\\index.html' -Algorithm SHA256");
+  expect(cmd).not.toMatch(/Get-FileHash|Invoke-WebRequest/);
+  expect(cmd).toContain('[Security.Cryptography.SHA256]::Create()');
+  expect(cmd).toContain("ReadAllBytes('dist\\client\\index.html')");
+  expect(cmd).toContain('AllowAutoRedirect = $false');
   expect(cmd).toContain("Headers['X-BWP-Client']");
   expect(cmd).toMatch(/if errorlevel 3 goto oldService[\s\S]+if not errorlevel 1 goto open[\s\S]+Bangumi-Watch-Planner\.exe/);
   expect(cmd).toMatch(/:oldService\s+echo .*stop .*reopen/i);
 });
 
-it.runIf(process.platform === 'win32')('runs the packaged PowerShell check with offline responses', async () => {
+it.runIf(process.platform === 'win32')('runs the CMD probe against a local fixture without opening or starting anything', async () => {
+  const { execFile } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
   const cmd = await readFile(windowsLauncher, 'utf8');
-  const probe = cmd.match(/-Command "(.+)"/)?.[1];
-  if (!probe) throw new Error('Missing PowerShell check');
-  const { spawnSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+  const probe = cmd.match(/\n:probe\s+([\s\S]+?)\s+:open/);
+  if (!probe || !probe[1].includes(url) || /\bstart\b/i.test(probe[1])) throw new Error('Unexpected CMD probe');
+
   const cwd = await mkdtemp(join(tmpdir(), 'planner package '));
+  let headers: Record<string, string> = { 'X-BWP-App': 'bangumi-watch-planner', 'X-BWP-Client': client };
+  const server = createServer((_req, res) => { res.writeHead(200, headers); res.end('{}'); });
+  const check = () => new Promise<number>((resolve, reject) => {
+    execFile('cmd.exe', ['/d', '/c', 'probe.cmd'], { cwd, timeout: 10_000 }, (error, _out, stderr) => {
+      if (!error) resolve(0);
+      else if (error.killed || typeof error.code !== 'number' || stderr) reject(error);
+      else resolve(error.code);
+    });
+  });
   try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string' || address.port === 3777) throw new Error('Unexpected test port');
+    const script = probe[1].replaceAll(url, 'http://127.0.0.1:' + address.port);
+    await writeFile(join(cwd, 'probe.cmd'), '@echo off\r\n' + script + '\r\n');
+    await expect(check()).resolves.toBe(4);
     await mkdir(join(cwd, 'dist', 'client'), { recursive: true });
     await writeFile(join(cwd, 'dist', 'client', 'index.html'), html);
-    const check = (headers: string) => {
-      const mock = 'function Invoke-WebRequest { [pscustomobject]@{Headers=@{' + headers + '}} }; ';
-      const command = probe.replace('catch { exit 4 }', 'catch { [Console]::Error.WriteLine($_.Exception.Message); exit 4 }');
-      const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', mock + command], {
-        cwd, encoding: 'utf8', timeout: 10_000
-      });
-      if (result.error) throw result.error;
-      if (result.status === 4) throw new Error('Windows package check failed: ' + result.stderr.trim());
-      return result.status;
-    };
-    const app = "'X-BWP-App'='bangumi-watch-planner'";
-    expect(check(app + "; 'X-BWP-Client'='" + client + "'")).toBe(0);
-    expect(check(app)).toBe(3);
-    expect(check(app + "; 'X-BWP-Client'='older'")).toBe(3);
-    expect(check('')).toBe(2);
+    await expect(check()).resolves.toBe(0);
+    delete headers['X-BWP-Client'];
+    await expect(check()).resolves.toBe(3);
+    headers['X-BWP-Client'] = 'older';
+    await expect(check()).resolves.toBe(3);
+    headers = {};
+    await expect(check()).resolves.toBe(2);
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await expect(check()).resolves.toBe(1);
   } finally {
+    if (server.listening) server.close();
     await rm(cwd, { recursive: true, force: true });
   }
-}, 20_000);
+}, 45_000);

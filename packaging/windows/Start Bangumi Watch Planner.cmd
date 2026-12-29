@@ -13,7 +13,22 @@ echo The service did not start. Keep this window open and review the error above
 goto failed
 
 :probe
-powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; try { $client = (Get-FileHash -LiteralPath 'dist\client\index.html' -Algorithm SHA256).Hash } catch { exit 4 }; try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:3777/api/auth/status' -MaximumRedirection 0 -TimeoutSec 2 } catch { if ($_.Exception.Status -eq 'ConnectFailure') { exit 1 }; exit 2 }; if ($r.Headers['X-BWP-App'] -ne 'bangumi-watch-planner') { exit 2 }; if ($r.Headers['X-BWP-Client'] -ne $client) { exit 3 }; exit 0"
+powershell.exe -NoProfile -NonInteractive -Command ^
+  "$ErrorActionPreference = 'Stop';" ^
+  "try {" ^
+  "  $sha = [Security.Cryptography.SHA256]::Create();" ^
+  "  $bytes = [IO.File]::ReadAllBytes('dist\client\index.html');" ^
+  "  $client = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')" ^
+  "} catch { exit 4 };" ^
+  "try {" ^
+  "  $request = [Net.WebRequest]::Create('http://127.0.0.1:3777/api/auth/status');" ^
+  "  $request.AllowAutoRedirect = $false; $request.Timeout = 2000; $request.Proxy = $null;" ^
+  "  $r = $request.GetResponse()" ^
+  "} catch {" ^
+  "  if ($_.Exception.GetBaseException().SocketErrorCode -eq 'ConnectionRefused') { exit 1 }; exit 2" ^
+  "};" ^
+  "if ($r.StatusCode -ne 200 -or $r.Headers['X-BWP-App'] -ne 'bangumi-watch-planner') { exit 2 };" ^
+  "if ($r.Headers['X-BWP-Client'] -ne $client) { exit 3 }; exit 0"
 exit /b %errorlevel%
 
 :open
