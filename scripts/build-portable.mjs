@@ -35,7 +35,7 @@ if (process.platform === 'darwin') {
   run('codesign', ['--force', '--deep', '--sign', '-', appDir]);
   run('codesign', ['--verify', '--deep', '--strict', appDir]);
   manifest = { executable: relative(releaseDir, join(resources, 'runtime', 'node')), args: ['dist/server/index.js'], cwd: relative(releaseDir, resources) };
-  writeFileSync(join(releaseDir, '使用说明.txt'), '将 Bangumi Watch Planner.app 移到“应用程序”或其他固定目录，双击打开。\n无需安装 Node.js 或使用终端。首次连接只需在页面粘贴 Bangumi 个人令牌。\n升级前请退出后台服务并备份 ~/Library/Application Support/BangumiWatchPlanner。替换应用后重新打开并刷新网页。\n本包尚未经过 Apple 公证，首次打开可能需要按 macOS 的提示允许打开。\n');
+  writeFileSync(join(releaseDir, '使用说明.txt'), '将 Bangumi Watch Planner.app 移到“应用程序”或其他固定目录，双击打开。\n应用仅供本机使用，无需安装 Node.js 或使用终端。首次连接只需在页面粘贴 Bangumi 个人令牌。\n升级前请退出后台服务并备份 ~/Library/Application Support/BangumiWatchPlanner。替换应用后重新打开并刷新网页。\n本包尚未经过 Apple 公证，首次打开可能需要按 macOS 的提示允许打开。\n');
 } else {
   const executable = join(releaseDir, `Bangumi-Watch-Planner${process.platform === 'win32' ? '.exe' : ''}`);
   const seaDir = join(root, 'dist', 'sea');
