@@ -6,7 +6,7 @@
 
 把今天要追的新番、想补的旧番和观看进度放在一起。本地运行，连接 Bangumi 收藏，跟随新番放送时间，自由选择想补的旧番。
 
-**[下载 v2.0.0](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v2.0.0)** · [启动与配置](#下载和启动) · [补番与进度](#补番与进度) · [历史版本](#保留的发行版)
+**[下载 v2.1.0](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v2.1.0)** · [启动与配置](#下载和启动) · [补番与进度](#补番与进度) · [历史版本](#保留的发行版)
 
 ![重新设计后的今日安排：精简侧栏、同步状态与追番卡片](./assets/readme/today.png)
 
@@ -25,7 +25,7 @@
 
 ## 下载和启动
 
-打开 [v2.0.0 下载页](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v2.0.0)，按电脑选择安装包，不要下载自动生成的 `Source code`。
+打开 [v2.1.0 下载页](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v2.1.0)，按电脑选择安装包，不要下载自动生成的 `Source code`。
 
 | 电脑 | 下载文件结尾 |
 | --- | --- |
@@ -60,6 +60,8 @@
 - 先退出后台服务。Windows 请连同完整便携目录做备份，源码部署保留 `data/`、已有的 `.env.local`、`.env` 以及 `DB_PATH` 指向的实际数据库目录。Mac 应用保留上文的数据目录。运行中的 SQLite 可能还在使用 WAL，单独复制主数据库可能遗漏最新记录。
 - 恢复时先保留现有副本，使用同一时间点的数据库与配置，不要混入其他快照的 `-wal` 或 `-shm` 文件。重新打开后核对收藏、观看进度和未提交操作。
 - 数据库可能含可直接使用的个人令牌和应用密钥。备份请存放在仅自己可访问的位置，不要作为排错附件上传。系统钥匙串和 Windows 当前用户保护的刷新令牌不会随数据库迁移。
+
+升级到 2.1 后首次连接会执行完整校准。校准仍沿用既有规则，可能把正在播出的本季想看条目转到在看。个别番剧拉取失败时保留原有分集和提醒，下次校准会继续处理。若页面提示后台版本不一致，请退出旧服务后重新打开应用，并刷新浏览器标签页。
 
 ### 自行部署
 
@@ -219,7 +221,7 @@ Bangumi 请求会在有限重试前释放失败响应，超时覆盖响应正文
 
 - Bangumi App Secret 只保存在本机环境文件或 SQLite 设置中。
 - access token 和 refresh token 不会发送到前端或提交到 Git。本地写入令牌通过 `HttpOnly` Cookie 发给浏览器，用于防止跨站请求，不限制局域网设备访问。
-- 应用使用 OAuth，不保存 Bangumi 账号密码。
+- 应用支持个人令牌或 OAuth，不保存 Bangumi 账号密码。页面使用本机字体，无需访问外部字体服务。
 - `.env.local`、`data/` 和 `logs/` 已加入 `.gitignore`。
 
 ## 开发
@@ -240,15 +242,16 @@ npm run build
 git diff --check
 ```
 
-Windows、Apple 芯片 Mac 和 Intel Mac 安装包由 `.github/workflows/release.yml` 在推送 `v*` 标签后分别构建。每个平台都会实际启动打包产物，检查 SQLite 和网页资源；三种产物全部通过后才发布 Release。
+Windows、Apple 芯片 Mac 和 Intel Mac 的安装包由 `.github/workflows/release.yml` 分别构建。每个平台都会实际启动打包产物，检查 SQLite、网页资源和构建标识。在独立分支手动运行该工作流只做验收。推送 `v*` 标签或在 `main` 上手动运行时，三个平台全部通过后会发布正式版。
 
 ## 保留的发行版
 
-日常使用请选择 **v2.0.0**。以下旧版保留供回退，功能与修复以各版本说明为准。
+日常使用请选择 **v2.1.0**。以下旧版保留供回退，功能与修复以各版本说明为准。
 
 | 版本 | 用途 |
 | --- | --- |
-| [v2.0.0](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v2.0.0) | 当前推荐版本，支持跨季追番、分集进度和本地播放 |
+| [v2.1.0](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v2.1.0) | 当前推荐版本，限制账户管理权限并保护升级、同步和片库数据 |
+| [v2.0.0](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v2.0.0) | 跨季追番、分集进度和本地播放 |
 | [v1.4.0](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v1.4.0) | 免运行环境与个人令牌连接 |
 | [v1.3.1](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v1.3.1) | 历史版本 |
 | [v1.2.1](https://github.com/Tr1meputiNe/bangumi-watch-planner/releases/tag/v1.2.1) | 历史版本 |
@@ -262,6 +265,8 @@ Windows、Apple 芯片 Mac 和 Intel Mac 安装包由 `.github/workflows/release
 在「追番」里点单部作品的「下载与订阅」，也可以从「本地文件」展开番剧后进入。Planner 会查询实际首播季度和原定季度，合并重复的蜜柑条目，再核对原名或中文名以及 Bangumi ID。缺少原定季度的追番如果在季末最后 14 天开播，也会补查下一季度。关联 ID 有冲突时排除该候选，缺少关联 ID 时需要手动确认。未找到匹配时可手动粘贴单番链接。点击「一键订阅」才会启用这部番的自动下载，加入在看不会自动订阅。
 
 新订阅默认勾选「补齐所有未看集数」，保存后会检查在看的番，之后每 5 分钟检查一次。取消勾选后只自动下载启用后发布的新集。已有订阅保留原设置。已看、合集、集号不明确和通过 Planner 移到废纸篓的集数都会跳过。自动和手动下载共用分集记录，同一集只选一个版本。默认优先简体和高清，标明 AI 放大的版本优先级较低。只允许明确标注中文字幕的版本，自动下载、手动选择和失败重试都遵守这条规则。默认等待 60 分钟后可以放宽画质和字幕组偏好，仍须符合关键词条件并有中文字幕标记。发布标记由发布者提供。高级设置可指定字幕组、语言、分辨率和等待时间。新订阅默认开启「优先 MKV」。画质和字幕条件相同时优先选 MKV，未标明格式的候选会尝试读取种子中的文件名。没有 MKV 时仍可下载其他格式，之后出现 MKV 也不会自动替换已入队版本。也可以刷新条目，手动选择尚未入队的单集。入队后可在「本地文件」查看下载进度。
+
+下载器只返回异步接收回执时，条目显示「待确认」。在受管目录下提交满 5 分钟后，点「刷新条目」。若仍未见任务，管理设备可点「重新核对第 N 集」。只有确认任务不存在且原目录可读、为空，才会解除占用。核对本身不会提交下载，也不会触发自动补齐。如需继续，请再次手动选择。未设置受管目录时，刷新只核对下载器中能明确匹配的任务，无法确认是否有本地文件。请到 qBittorrent 查看。
 
 首次绑定时，点「仅手动下载」即可保存 RSS 并关闭自动下载。新订阅可能需要等待片刻才能收到条目，可点「刷新条目」更新。
 

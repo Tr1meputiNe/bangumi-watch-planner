@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -61,8 +61,13 @@ try {
     if (!response.ok || !(asset.endsWith('.css') ? contentType.includes('text/css') : /javascript/.test(contentType))) {
       throw new Error(`Packaged asset is unavailable: ${asset}`);
     }
-    await response.arrayBuffer();
+    const body = await response.text();
+    if (!body) throw new Error(`Empty packaged asset: ${asset}`);
+    if (asset.endsWith('.css') && /@import\s*(?:url\()?["']?(?:https?:)?\/\//i.test(body)) {
+      throw new Error('Packaged styles must work without external imports');
+    }
   }
+  if (process.platform === 'win32') await checkWindowsLauncher(html);
   const backlog = await (await fetch(`${base}/api/backlog`, { signal: AbortSignal.timeout(2000) })).json();
   if (!Array.isArray(backlog.active) || backlog.active.length !== 0) throw new Error('Packaged SQLite initialization failed');
   console.log(JSON.stringify({ portable: packageDir, platform: manifest.platform, arch: manifest.arch, authenticated: status.authenticated, staticAssets: true, sqlite: true }));
@@ -76,4 +81,26 @@ try {
     if (child.exitCode === null && !child.signalCode) { child.kill('SIGKILL'); await once(child, 'exit'); }
   }
   await rm(temporary, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
+// Use the real running EXE and CMD probe. Redirect only the port and the GUI actions in a temporary copy.
+async function checkWindowsLauncher(html) {
+  const cmd = await readFile(join(packageDir, 'Start Bangumi Watch Planner.cmd'), 'utf8');
+  const probe = cmd.replaceAll('http://127.0.0.1:3777', base)
+    .replace(/^ +if %%i==1 start .+$/m, '  exit /b 5')
+    .replace(/^start "" .+$/m, 'echo OPEN_PLANNER')
+    .replace(/^pause$/m, 'rem no interactive prompt');
+  if (probe.includes('http://127.0.0.1:3777/') || probe.includes('start "')) throw new Error('Unexpected launcher structure');
+  await writeFile(join(temporary, 'verify.cmd'), probe);
+  const client = join(temporary, 'dist', 'client');
+  await mkdir(client, { recursive: true });
+  for (const stale of [false, true]) {
+    await writeFile(join(client, 'index.html'), stale ? 'another build' : html);
+    const result = spawnSync('cmd.exe', ['/d', '/c', 'verify.cmd'], { cwd: temporary, encoding: 'utf8', timeout: 15000 });
+    if (result.error) throw result.error;
+    if (result.status !== (stale ? 1 : 0) || result.stdout.includes('OPEN_PLANNER') === stale) {
+      throw new Error('Windows launcher failed to distinguish matching and stale packages');
+    }
+  }
+  console.log('Windows CMD accepted this build and refused an in-place replacement');
 }
