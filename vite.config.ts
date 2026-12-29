@@ -10,10 +10,12 @@ export default defineConfig({
     apply: 'build',
     // Vite hashes the browser assets already. Include server-only changes in the same installation ID.
     transformIndexHtml(html) {
-      const hash = createHash('sha256').update(html).update(readFileSync('package-lock.json'));
+      const hash = createHash('sha256').update(html.replaceAll('\r\n', '\n'));
+      const include = (name: string) => hash.update(name.replaceAll('\\', '/')).update(readFileSync(name, 'utf8').replaceAll('\r\n', '\n'));
+      include('package-lock.json');
       for (const dir of ['src/server', 'src/shared']) {
         for (const file of readdirSync(dir, { recursive: true, encoding: 'utf8' }).sort()) {
-          if (file.endsWith('.ts')) hash.update(readFileSync(join(dir, file)));
+          if (file.endsWith('.ts')) include(join(dir, file));
         }
       }
       return [{ tag: 'meta', attrs: { name: 'bwp-build', content: hash.digest('hex') } }];

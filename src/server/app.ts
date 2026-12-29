@@ -72,8 +72,12 @@ export function buildApp({
         return reply.code(403).send({ error: '请从 Planner 本站访问。' });
       }
     }
-    if (!apiToken) return;
     if (!request.url.startsWith('/api/')) return;
+    const clientBuild = request.headers['x-bwp-build'];
+    if (clientBuild && page?.buildId && clientBuild !== page.buildId) {
+      return reply.code(409).send({ error: '后台服务已更新，请刷新页面后重试。' });
+    }
+    if (!apiToken) return;
     if (request.url.startsWith('/api/events')) {
       if (parseCookieValue(request.headers.cookie, API_TOKEN_COOKIE) !== apiToken) {
         return reply.code(403).send({ error: 'Invalid local API token' });

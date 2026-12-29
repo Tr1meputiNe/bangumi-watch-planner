@@ -10,7 +10,7 @@ async function api<T>(input: RequestInfo | URL, init?: RequestInit, retryOnInval
     const body = await response.json().catch(() => null) as unknown;
     const bodyError = body && typeof body === 'object' && 'error' in body ? body.error : undefined;
     if (response.status === 403 && typeof bodyError === 'string' && bodyError.includes('Invalid local API token') && retryOnInvalidToken && init?.method && init.method !== 'GET') {
-      await refreshApiToken();
+      await getAuthStatus();
       return api<T>(input, init, false);
     }
     const message = typeof bodyError === 'string' && bodyError.trim()
@@ -24,7 +24,19 @@ async function api<T>(input: RequestInfo | URL, init?: RequestInit, retryOnInval
   return (await response.json()) as T;
 }
 
+function clientBuildId() {
+  return document.querySelector<HTMLMetaElement>('meta[name="bwp-build"]')?.content;
+}
+
 async function request(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  if (init?.method && init.method !== 'GET') {
+    const buildId = clientBuildId();
+    if (buildId) {
+      const headers = new Headers(init.headers);
+      headers.set('x-bwp-build', buildId);
+      init = { ...init, headers };
+    }
+  }
   try {
     return init ? await fetch(input, init) : await fetch(input);
   } catch (error) {
@@ -35,19 +47,13 @@ async function request(input: RequestInfo | URL, init?: RequestInit): Promise<Re
   }
 }
 
-async function refreshApiToken(): Promise<void> {
-  const response = await request('/api/auth/status');
-  if (!response.ok) {
-    return;
-  }
-  await response.json();
-}
+export class BuildMismatchError extends Error {}
 
 export async function getAuthStatus(): Promise<AuthStatus> {
   const status = await api<AuthStatus>('/api/auth/status');
-  const buildId = document.querySelector<HTMLMetaElement>('meta[name="bwp-build"]')?.content;
+  const buildId = clientBuildId();
   if (buildId && status.buildId !== buildId) {
-    throw new Error('页面与后台服务版本不一致，请重新启动 Bangumi Watch Planner 并刷新页面。');
+    throw new BuildMismatchError('页面与后台服务版本不一致，请重新启动 Bangumi Watch Planner 并刷新页面。');
   }
   return status;
 }

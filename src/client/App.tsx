@@ -21,6 +21,7 @@ import {
   type LucideIcon
 } from 'lucide-react';
 import {
+  BuildMismatchError,
   dismissFailedOperation,
   getAuthStatus,
   getBacklog,
@@ -236,8 +237,12 @@ export default function App() {
     try {
       const auth = await getAuthStatus();
       if (version === loadVersions.current.auth) setState((current) => ({ ...current, auth }));
-    } catch {
-      // A temporary network or Keychain outage must leave the current page usable.
+    } catch (error) {
+      // Transient connection failures keep the cached view. Another build requires a fresh page.
+      if (error instanceof BuildMismatchError && version === loadVersions.current.auth) {
+        loadVersions.current.dashboard++;
+        setState({ auth: null, dashboard: null, error: error.message });
+      }
     }
   }, []);
 
