@@ -55,7 +55,7 @@ const dashboard = createDashboardService({
   async syncCollections(input) {
     const result = await syncAnimeCollections(input);
     // A full sync after login or recovery also satisfies this upgrade's calibration.
-    if (result.mode === 'full' && !result.subjectsFailed) {
+    if (result.mode === 'full' && !result.subjectsFailed && !input.protectedSubjectIds?.size) {
       await repository.setSetting(calibrationKey, new Date().toISOString());
     }
     return result;

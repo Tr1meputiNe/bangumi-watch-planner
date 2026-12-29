@@ -75,7 +75,12 @@ describe('collection sync integration', () => {
     ]);
   });
 
-  it.each([0, 1])('preserves progress and reminders on a sudden empty episode list (progress %i)', async progress => {
+  it.each([
+    { progress: 0, missing: 'empty', replacement: [] },
+    { progress: 1, missing: 'empty', replacement: [] },
+    { progress: 0, missing: 'special only', replacement: [episodeCollection(110, 101, 1, 1)] },
+    { progress: 1, missing: 'special only', replacement: [episodeCollection(110, 101, 1, 1)] }
+  ])('preserves progress and reminders when main episodes disappear ($missing, progress $progress)', async ({ progress, replacement }) => {
     const today = '2026-07-19';
     const data = mainEpisodes(101, 3);
     if (progress) data[0].type = 2;
@@ -88,13 +93,44 @@ describe('collection sync integration', () => {
     await repository.dismissEpisode(data[2].episode.id, today);
     const cached = await repository.listEpisodes(101);
 
-    getSubjectEpisodes.mockResolvedValueOnce({ total: 0, data: [] });
+    getSubjectEpisodes.mockResolvedValueOnce({ total: replacement.length, data: replacement });
     await expect(syncAnimeCollections(deps)).rejects.toMatchObject({ kind: 'invalid-response' });
     expect((await repository.getSubject(101))?.epStatus).toBe(progress);
     expect(await repository.listEpisodes(101)).toEqual(cached);
 
     expect((await syncAnimeCollections({ ...deps, mode: 'incremental' })).changedSubjectIds).toEqual([101]);
     expect(await repository.listEpisodes(101)).toEqual(cached);
+  });
+
+  it('retries a first sync with reported progress but no episodes even if the summary does not change', async () => {
+    const today = '2026-07-19';
+    const getSubjectEpisodes = vi.fn<BangumiClient['getSubjectEpisodes']>()
+      .mockResolvedValueOnce({ total: 0, data: [] })
+      .mockResolvedValueOnce({ total: 1, data: [{ ...episodeCollection(1, 101, 1), type: 2 }] });
+    const client = clientFor({ 1: [], 3: [{ ...collection(101, 3), ep_status: 1 }], 4: [] },
+      catalogFor(today), { getSubjectEpisodes });
+    const deps = { username: 'sai', client, repository, today };
+    await expect(syncAnimeCollections(deps)).rejects.toMatchObject({ kind: 'invalid-response' });
+    expect(await repository.listCollectionSnapshots()).toEqual([]);
+    expect((await syncAnimeCollections({ ...deps, mode: 'incremental' })).changedSubjectIds).toEqual([101]);
+    expect((await repository.getSubject(101))?.epStatus).toBe(1);
+  });
+
+  it('keeps ordinary specials without progress and counts a numbered finale after its main episodes', async () => {
+    const today = '2026-07-19';
+    const finale = episodeCollection(3, 102, 3, 1);
+    finale.episode.ep = 0;
+    const client = clientFor({ 1: [], 3: [collection(101, 3), { ...collection(102, 3, 3), ep_status: 3 }], 4: [] },
+      catalogFor(today), {
+        getSubjectEpisodes: async id => id === 101
+          ? { total: 1, data: [episodeCollection(1, id, 1, 1)] }
+          : { total: 3, data: [...mainEpisodes(id, 2), finale].map(episode => ({ ...episode, type: 2 })) }
+      });
+    const result = await syncAnimeCollections({ username: 'sai', client, repository, today });
+    expect(result.subjectsSynced).toBe(2);
+    expect(await repository.listEpisodes(101)).toHaveLength(1);
+    expect(await repository.listSubjectProgressEpisodes(101)).toEqual([]);
+    expect((await repository.getSubject(102))?.epStatus).toBe(3);
   });
 
   it('accepts an empty episode list for an unaired title without progress', async () => {

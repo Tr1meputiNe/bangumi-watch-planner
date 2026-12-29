@@ -51,6 +51,21 @@ describe('first full calibration', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
+  it('defers calibration while a local operation protects a subject', async () => {
+    const db = createRepository(runtime.dbPath);
+    const id = await db.enqueueOperation({
+      resourceKey: 'subject:101', kind: 'episodes_watched', payload: '{"episodeIds":[111]}', rollback: '{}', retryUntil: '2027-01-01'
+    });
+    await db.failOperation(id, 'offline', '2026-12-26', 'paused');
+    db.close();
+    const { repository, dashboard } = await boot();
+    expect(runtime.sync.mock.calls[0][0].protectedSubjectIds?.has(101)).toBe(true);
+    expect(await repository.getSetting(calibrationKey)).toBeNull();
+    await repository.completeOperation(id);
+    await dashboard.syncNow('full');
+    expect(await repository.getSetting(calibrationKey)).toBeTruthy();
+  });
+
   it('upgrades a previously calibrated database only once', async () => {
     const old = createRepository(runtime.dbPath);
     await old.setSetting('sync_calibration_incremental_v1', '2026-09-01');

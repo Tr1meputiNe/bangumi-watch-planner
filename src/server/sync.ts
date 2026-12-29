@@ -240,8 +240,9 @@ export async function syncAnimeCollections({
       const reuseTimes = !freshMetadata && snapshots.get(subject.id)?.fingerprint !== RESET_BROADCAST_FINGERPRINT;
       const episodes = await getAllSubjectEpisodes(client, subject, broadcastSchedules, reuseTimes ? previousEpisodes : []);
       if (deferProtected(subject.id)) return;
-      // A new title may have no episodes. A sudden empty list would also erase local reminders.
-      if (!episodes.length && previousEpisodes.length) throw invalidPage();
+      const mainCount = mainEpisodeCount(episodes);
+      // Even a numbered special can count toward progress only after its preceding main episodes.
+      if (!mainCount && (previousEpisodes.length || collection.ep_status > 0)) throw invalidPage();
       const remoteWatchTime = episodes
         .filter((episode) => episode.collectionType === 2
           && (!existing?.lastWatchedAt || previousTypes.get(episode.id) !== 2))
@@ -262,7 +263,7 @@ export async function syncAnimeCollections({
         && (isStillUpdating(episodes, today) || (airDate && isValidDateString(airDate) && airDate >= today))
         ? { ...classification, plannerMode: 'seasonal' as const }
         : classification;
-      const eps = Math.max(apiTotal, collection.ep_status, mainEpisodeCount(episodes), highestMainEpisodeNumber(episodes));
+      const eps = Math.max(apiTotal, collection.ep_status, mainCount, highestMainEpisodeNumber(episodes));
       await repository.upsertSubject({
         ...subject,
         ...resolvedClassification,
