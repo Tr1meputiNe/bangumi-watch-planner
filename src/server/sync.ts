@@ -238,6 +238,8 @@ export async function syncAnimeCollections({
       const reuseTimes = !freshMetadata && snapshots.get(subject.id)?.fingerprint !== RESET_BROADCAST_FINGERPRINT;
       const episodes = await getAllSubjectEpisodes(client, subject, broadcastSchedules, reuseTimes ? previousEpisodes : []);
       if (deferProtected(subject.id)) return;
+      // A new title may have no episodes. A sudden empty list would also erase local reminders.
+      if (!episodes.length && previousEpisodes.length) throw invalidPage();
       const remoteWatchTime = episodes
         .filter((episode) => episode.collectionType === 2
           && (!existing?.lastWatchedAt || previousTypes.get(episode.id) !== 2))

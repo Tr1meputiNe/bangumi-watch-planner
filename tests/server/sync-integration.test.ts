@@ -75,6 +75,38 @@ describe('collection sync integration', () => {
     ]);
   });
 
+  it.each([0, 1])('preserves progress and reminders on a sudden empty episode list (progress %i)', async progress => {
+    const today = '2026-07-19';
+    const data = mainEpisodes(101, 3);
+    if (progress) data[0].type = 2;
+    const getSubjectEpisodes = vi.fn(async () => ({ total: data.length, data }));
+    const client = clientFor({ 1: [], 3: [{ ...collection(101, 3), ep_status: progress }], 4: [] },
+      catalogFor(today), { getSubjectEpisodes });
+    const deps = { username: 'sai', client, repository, today };
+    await syncAnimeCollections(deps);
+    await repository.snoozeEpisodeUntil(data[1].episode.id, '2026-07-20');
+    await repository.dismissEpisode(data[2].episode.id, today);
+    const cached = await repository.listEpisodes(101);
+
+    getSubjectEpisodes.mockResolvedValueOnce({ total: 0, data: [] });
+    await expect(syncAnimeCollections(deps)).rejects.toMatchObject({ kind: 'invalid-response' });
+    expect((await repository.getSubject(101))?.epStatus).toBe(progress);
+    expect(await repository.listEpisodes(101)).toEqual(cached);
+
+    expect((await syncAnimeCollections({ ...deps, mode: 'incremental' })).changedSubjectIds).toEqual([101]);
+    expect(await repository.listEpisodes(101)).toEqual(cached);
+  });
+
+  it('accepts an empty episode list for an unaired title without progress', async () => {
+    const today = '2026-07-19';
+    const client = clientFor({ 1: [], 3: [collection(101, 3, 12, '2026-07-30')], 4: [] },
+      catalogFor(today), { getSubjectEpisodes: async () => ({ total: 0, data: [] }) });
+    const deps = { username: 'sai', client, repository, today };
+    await expect(syncAnimeCollections(deps)).resolves.toMatchObject({ subjectsSynced: 1, episodesSynced: 0 });
+    expect((await syncAnimeCollections({ ...deps, mode: 'incremental' })).changedSubjectIds).toEqual([]);
+    expect(await repository.getSubject(101)).toMatchObject({ eps: 12, epStatus: 0 });
+  });
+
   it('classifies current seasonal, unrelated backlog, wishlist, and held collections without remote writes', async () => {
     await repository.upsertSubject({
       ...subjectWrite(999, 2),
