@@ -13,6 +13,7 @@ echo The service did not start. Keep this window open and review the error above
 goto failed
 
 :probe
+rem Allow time for Windows TCP retries. Only a refused connection means the port is free.
 powershell.exe -NoProfile -NonInteractive -Command ^
   "$ErrorActionPreference = 'Stop';" ^
   "try {" ^
@@ -22,10 +23,12 @@ powershell.exe -NoProfile -NonInteractive -Command ^
   "} catch { exit 4 };" ^
   "try {" ^
   "  $request = [Net.WebRequest]::Create('http://127.0.0.1:3777/api/auth/status');" ^
-  "  $request.AllowAutoRedirect = $false; $request.Timeout = 2000; $request.Proxy = $null;" ^
+  "  $request.AllowAutoRedirect = $false; $request.Timeout = 5000; $request.Proxy = $null;" ^
   "  $r = $request.GetResponse()" ^
   "} catch {" ^
-  "  if ($_.Exception.GetBaseException().SocketErrorCode -eq 'ConnectionRefused') { exit 1 }; exit 2" ^
+  "  $reason = $_.Exception.GetBaseException();" ^
+  "  if ($reason.SocketErrorCode -eq 'ConnectionRefused') { exit 1 };" ^
+  "  [Console]::WriteLine($reason.Message); exit 2" ^
   "};" ^
   "if ($r.StatusCode -ne 200 -or $r.Headers['X-BWP-App'] -ne 'bangumi-watch-planner') { exit 2 };" ^
   "if ($r.Headers['X-BWP-Client'] -ne $client) { exit 3 }; exit 0"

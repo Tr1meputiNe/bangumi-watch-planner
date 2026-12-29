@@ -145,12 +145,20 @@ it.runIf(process.platform === 'win32')('runs the CMD probe against a local fixtu
 
   const cwd = await mkdtemp(join(tmpdir(), 'planner package '));
   let headers: Record<string, string> = { 'X-BWP-App': 'bangumi-watch-planner', 'X-BWP-Client': client };
-  const server = createServer((_req, res) => { res.writeHead(200, headers); res.end('{}'); });
+  let unresponsive = false;
+  const server = createServer((_req, res) => {
+    if (unresponsive) return;
+    res.writeHead(200, headers);
+    res.end('{}');
+  });
   const check = () => new Promise<number>((resolve, reject) => {
-    execFile('cmd.exe', ['/d', '/c', 'probe.cmd'], { cwd, timeout: 10_000 }, (error, _out, stderr) => {
+    execFile('cmd.exe', ['/d', '/c', 'probe.cmd'], { cwd, timeout: 10_000 }, (error, stdout, stderr) => {
       if (!error) resolve(0);
       else if (error.killed || typeof error.code !== 'number' || stderr) reject(error);
-      else resolve(error.code);
+      else {
+        if (stdout.trim()) console.info(stdout.trim());
+        resolve(error.code);
+      }
     });
   });
   try {
@@ -172,6 +180,9 @@ it.runIf(process.platform === 'win32')('runs the CMD probe against a local fixtu
     await expect(check()).resolves.toBe(3);
     headers = {};
     await expect(check()).resolves.toBe(2);
+    unresponsive = true;
+    await expect(check()).resolves.toBe(2);
+    server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     await expect(check()).resolves.toBe(1);
   } finally {
