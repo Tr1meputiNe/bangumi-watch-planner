@@ -144,8 +144,12 @@ it.runIf(process.platform === 'win32')('runs the packaged PowerShell check with 
     await writeFile(join(cwd, 'dist', 'client', 'index.html'), html);
     const check = (headers: string) => {
       const mock = 'function Invoke-WebRequest { [pscustomobject]@{Headers=@{' + headers + '}} }; ';
-      const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', mock + probe], { cwd });
+      const command = probe.replace('catch { exit 4 }', 'catch { [Console]::Error.WriteLine($_.Exception.Message); exit 4 }');
+      const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', mock + command], {
+        cwd, encoding: 'utf8', timeout: 10_000
+      });
       if (result.error) throw result.error;
+      if (result.status === 4) throw new Error('Windows package check failed: ' + result.stderr.trim());
       return result.status;
     };
     const app = "'X-BWP-App'='bangumi-watch-planner'";
