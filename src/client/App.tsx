@@ -29,6 +29,7 @@ import {
   getDashboard,
   getHeldSubjects,
   getSyncStatus,
+  getTodayBacklog,
   retryOperation,
   saveOAuthConfig,
   savePersonalAccessToken,
@@ -250,15 +251,21 @@ export default function App() {
     if (state.auth?.reauthorizationRequired) setConnectionOpen(true);
   }, [state.auth?.reauthorizationRequired]);
 
-  const [backlogState, loadBacklog] = useViewData(
-    getBacklog, Boolean(state.auth?.authenticated) && (activeView === 'today' || activeView === 'backlog'), showError
-  );
+  const keptRecent = useRef<number[]>([]);
+  const readToday = useCallback(() => getTodayBacklog(keptRecent.current), []);
+  const signedIn = Boolean(state.auth?.authenticated);
+  const [todayState, loadToday] = useViewData(readToday, signedIn && activeView === 'today', showError);
+  const [backlogState, loadBacklog] = useViewData(getBacklog, signedIn && activeView === 'backlog', showError);
   const [calendarState, loadCalendar] = useViewData(getCalendar, activeView === 'calendar');
   const [heldState, loadHeld] = useViewData(getHeldSubjects, activeView === 'held', showError);
 
   const refreshBacklogAndDashboard = useCallback(async () => {
-    await Promise.all([loadDashboardOnly(), loadBacklog()]);
-  }, [loadDashboardOnly, loadBacklog]);
+    const view = activeViewRef.current;
+    const reads = [loadDashboardOnly()];
+    if (view === 'today') reads.push(loadToday());
+    if (view === 'backlog') reads.push(loadBacklog());
+    await Promise.all(reads);
+  }, [loadDashboardOnly, loadToday, loadBacklog]);
 
   const refreshHeldAndPlanning = useCallback(async () => {
     await Promise.all([loadHeld(), refreshBacklogAndDashboard()]);
@@ -520,9 +527,11 @@ export default function App() {
     if (activeView !== view) {
       if (view === 'calendar' && calendarState.data) void loadCalendar();
       if (view === 'held' && heldState.data) void loadHeld();
-      if ((view === 'today' || view === 'backlog') && backlogState.data) void refreshBacklogAndDashboard();
+      keptRecent.current = [];
+      if (view === 'today' && todayState.data) void loadToday();
+      if (view === 'backlog' && backlogState.data) void loadBacklog();
       if (view === 'backlog') void refreshAnimeSearch();
-      if (view === 'watching') void loadDashboardOnly();
+      if (view === 'watching' || view === 'today' || view === 'backlog') void loadDashboardOnly();
     }
     activeViewRef.current = view;
     setActiveView(view);
@@ -628,9 +637,10 @@ export default function App() {
               <WatchingView
                 mode="today"
                 dashboard={state.dashboard}
-                backlog={backlogState.data}
-                backlogError={backlogState.error}
-                onRetryBacklog={loadBacklog}
+                backlog={todayState.data}
+                backlogError={todayState.error}
+                onRetryBacklog={loadToday}
+                onKeepRecent={ids => { keptRecent.current = ids; }}
                 disabled={isPending}
                 refreshVersion={subjectRefreshVersion}
                 onChanged={refreshBacklogAndDashboard}

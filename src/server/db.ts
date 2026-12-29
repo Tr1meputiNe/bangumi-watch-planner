@@ -24,6 +24,7 @@ export const RESET_BROADCAST_FINGERPRINT = 'reset-broadcast';
 export type Repository = SyncRepository & {
   close(): void;
   listEpisodes(subjectId?: number): Promise<EpisodeRow[]>;
+  listTodayBacklog(keep: number[], limit: number): Promise<DashboardSubject[]>;
   listSubjects(): Promise<DashboardSubject[]>;
   setSubjectState(subjectId: number, state: Pick<SubjectRow, 'collectionType' | 'plannerMode' | 'completedAt'>): Promise<void>;
   listWishlist(query: string, year: number | null | 'unknown'): Promise<WishlistData>;
@@ -262,6 +263,17 @@ function initializeRepository(db: Database.Database): Repository {
     async listSubjectsByMode(mode, types) {
       if (types.length === 0) return [];
       return selectDashboardSubjects(db, `where planner_mode = ? and collection_type in (${placeholders(types)})`, [mode, ...types]);
+    },
+
+    async listTodayBacklog(keep, limit) {
+      // Limit IDs before loading episodes. Keep edited cards even after an undo or completion.
+      const recent = db.prepare(`select id from subjects
+        where planner_mode = 'backlog' and collection_type = 3 and julianday(last_watched_at) is not null
+        order by julianday(last_watched_at) desc, id limit ?`).pluck().all(limit);
+      const ids = [...recent, ...keep];
+      if (!ids.length) return [];
+      return selectDashboardSubjects(db,
+        `where planner_mode = 'backlog' and collection_type in (3, 2) and id in (${placeholders(ids)})`, ids);
     },
 
     async setSubjectState(subjectId, state) {

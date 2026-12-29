@@ -37,6 +37,15 @@ import type {
 } from './types.js';
 import { watchedEpisodeCount, type EpisodeProgressUpdate, type Repository } from './db.js';
 
+const RECENT_BACKLOG_LIMIT = 6;
+
+function recentBacklog(active: DashboardSubject[]) {
+  return active
+    .filter((subject) => subject.lastWatchedAt && Number.isFinite(Date.parse(subject.lastWatchedAt)))
+    .sort((a, b) => Date.parse(b.lastWatchedAt!) - Date.parse(a.lastWatchedAt!) || a.id - b.id)
+    .slice(0, RECENT_BACKLOG_LIMIT);
+}
+
 type OperationPayload = {
   owner?: string | null;
   subjectId: number;
@@ -667,21 +676,29 @@ export function createDashboardService({
       return repository.listSubjectProgressEpisodes(subjectId);
     },
 
+    async getTodayBacklog(keep) {
+      const subjects = await repository.listTodayBacklog(keep, RECENT_BACKLOG_LIMIT);
+      const active = subjects.filter(subject => subject.collectionType === 3);
+      const recent = recentBacklog(active);
+      const card = (subject: DashboardSubject) => ({ ...compactSubject(subject), progressEpisodes: subject.progressEpisodes });
+      return {
+        recent: recent.map(card),
+        active: active.filter(subject => !recent.includes(subject)).map(card),
+        completed: subjects.filter(subject => subject.collectionType === 2).map(card)
+      };
+    },
+
     async getBacklog(): Promise<BacklogData> {
       const subjects = await repository.listSubjectsByMode('backlog', [3, 4, 2]);
       const active = subjects.filter((subject) => subject.collectionType === 3);
       const held = subjects.filter((subject) => subject.collectionType === 4);
       const completed = subjects.filter((subject) => subject.collectionType === 2);
-      const recent = active
-        .filter((subject) => subject.lastWatchedAt && Number.isFinite(Date.parse(subject.lastWatchedAt)))
-        .sort((a, b) => Date.parse(b.lastWatchedAt!) - Date.parse(a.lastWatchedAt!) || a.id - b.id)
-        .slice(0, 6);
       return {
         today: todayInShanghai(clock()),
         todayTasks: [],
         futureDays: [],
         estimatedCompletionDate: null,
-        recent,
+        recent: recentBacklog(active),
         active,
         held,
         completed

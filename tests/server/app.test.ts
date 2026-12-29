@@ -117,6 +117,35 @@ describe('HTTP API', () => {
     await app.close();
   });
 
+  it('keeps the full backlog as default and bounds the Today selection without mixing caches', async () => {
+    const getBacklog = vi.fn<DashboardService['getBacklog']>().mockResolvedValue({
+      today: '2026-07-19', todayTasks: [], futureDays: [], active: [], held: [], completed: [], estimatedCompletionDate: null
+    });
+    const getTodayBacklog = vi.fn(async () => ({ active: [], completed: [], recent: [] }));
+    const app = testApp({ getBacklog, getTodayBacklog });
+    try {
+      const url = '/api/backlog';
+      const full = await app.inject(url);
+      const headers = { 'x-bwp-view': 'today' };
+      const today = await app.inject({ url, headers });
+      for (const response of [full, today]) {
+        expect(response.statusCode).toBe(200);
+        expect(response.headers.vary?.toString().toLowerCase()).toContain('x-bwp-view');
+        expect(response.headers.vary?.toString().toLowerCase()).toContain('x-bwp-keep');
+      }
+      expect(getBacklog).toHaveBeenCalledExactlyOnceWith();
+      expect(getTodayBacklog).toHaveBeenCalledExactlyOnceWith([]);
+      await app.inject({ url, headers: { ...headers, 'x-bwp-keep': '7,2,5,4' } });
+      expect(getTodayBacklog).toHaveBeenLastCalledWith([7, 2, 5, 4]);
+      for (const keep of ['1,2,3,4,5', '0', '9007199254740992', '3.5', '1,,2']) {
+        expect((await app.inject({ url, headers: { ...headers, 'x-bwp-keep': keep } })).statusCode).toBe(400);
+      }
+      expect(getTodayBacklog).toHaveBeenCalledTimes(2);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('returns auth status and dashboard data', async () => {
     const getAuthStatus = vi.fn(async () => ({
       authenticated: true,
@@ -916,6 +945,7 @@ function testApp(dashboardOverrides: Partial<DashboardService> = {}, { auth, ...
     dashboard: {
       getDashboard: vi.fn(),
       getSubjectEpisodes: vi.fn(),
+      getTodayBacklog: vi.fn(),
       getBacklog: vi.fn(),
       getHeldSubjects: vi.fn(),
       getWishlist: vi.fn(),

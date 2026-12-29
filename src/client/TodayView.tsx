@@ -3,7 +3,7 @@ import {
   BellOff, CalendarClock, CalendarDays, ChevronDown, ChevronRight, CircleCheck, CloudDownload, Ellipsis, ExternalLink,
   HardDrive, History, Play, Rss, Undo2, X
 } from 'lucide-react';
-import type { BacklogData, DashboardData, DashboardSubject, DashboardSubjectSummary, EpisodeRow } from '../server/types.js';
+import type { BacklogData, DashboardData, DashboardSubjectSummary, EpisodeRow, TodayBacklog, TodaySubject } from '../server/types.js';
 import { displayEpisodeTitle, displaySubjectName, episodeProgress } from '../shared/format.js';
 import { dismissReminder, markUnwatched, markWatched, markWatchedThrough, snoozeReminderUntilTomorrow, undoWatchedThrough } from './api.js';
 import WatchProgressGrid, { formatEpisodeProgress } from './WatchProgressGrid.js';
@@ -16,7 +16,8 @@ import './today.css';
 
 export type TodayProps = {
   dashboard: DashboardData;
-  backlog?: BacklogData | null;
+  backlog?: TodayBacklog | BacklogData | null;
+  onKeepRecent?(ids: number[]): void;
   backlogError?: string | null;
   onRetryBacklog?(): Promise<void>;
   disabled: boolean;
@@ -36,7 +37,7 @@ type Card = {
   title: string;
   date: string;
   time: string;
-  recent?: DashboardSubject;
+  recent?: TodaySubject;
   finished?: boolean;
   file?: Media['files'][number];
 };
@@ -100,7 +101,7 @@ function useTodayDialog(open: boolean) {
   return dialog;
 }
 
-export default function TodayView({ dashboard, backlog, backlogError, onRetryBacklog, disabled, onOpenBacklog, onChanged, onError }: TodayProps) {
+export default function TodayView({ dashboard, backlog, backlogError, onRetryBacklog, onKeepRecent, disabled, onOpenBacklog, onChanged, onError }: TodayProps) {
   const media = useMedia();
   const [today, setToday] = useState(dateLabel);
   const [filter, setFilter] = useState<Filter>('全部');
@@ -138,7 +139,11 @@ export default function TodayView({ dashboard, backlog, backlogError, onRetryBac
 
   const { pending: updates, recent } = buildFeed(dashboard, backlog, media, recentOrder);
   const pending = updates.filter(item => !removed.includes(item.id));
-  const keepOrder = () => setRecentOrder(recent.map(item => item.subjectId));
+  const keepOrder = () => {
+    const ids = recent.map(item => item.subjectId);
+    setRecentOrder(ids);
+    onKeepRecent?.(ids);
+  };
   const groups = {
     全部: pending,
     可播放: pending.filter((card) => card.file?.ready),

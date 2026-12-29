@@ -2,7 +2,7 @@ import type { MediaLibrary } from '../shared/media.js';
 import type { MikanResult } from '../server/mikan.js';
 export type { MediaFile, MediaLibrary } from '../shared/media.js';
 import type { DownloadAllResult, RssState } from '../server/rss-downloads.js';
-import type { AnimeSearchResult, AnimeSearchSubject, SeasonMatchInput, AuthStatus, BacklogData, CalendarDay, DashboardData, DashboardSubject, EpisodeRow, SeasonOffset, SyncStatus, UpcomingSeasonData, WishlistData } from '../server/types.js';
+import type { AnimeSearchResult, AnimeSearchSubject, SeasonMatchInput, AuthStatus, BacklogData, CalendarDay, DashboardData, DashboardSubject, EpisodeRow, SeasonOffset, SyncStatus, TodayBacklog, UpcomingSeasonData, WishlistData } from '../server/types.js';
 
 async function api<T>(input: RequestInfo | URL, init?: RequestInit, retryOnInvalidToken = true): Promise<T> {
   const response = await request(input, init);
@@ -131,6 +131,12 @@ export function downloadAllSubjectRss(subjectId: number, url: string): Promise<D
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ url })
+  });
+}
+
+export function getTodayBacklog(keep: number[]): Promise<TodayBacklog> {
+  return api<TodayBacklog>('/api/backlog', {
+    headers: { 'x-bwp-view': 'today', ...(keep.length ? { 'x-bwp-keep': keep.join(',') } : {}) }
   });
 }
 

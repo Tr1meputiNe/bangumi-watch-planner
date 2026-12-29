@@ -226,7 +226,14 @@ export function buildApp({
       return rss.downloads.downloadAll(parsePositiveInteger(request.params.subjectId), parseFeedUrl(request.body?.url));
     }
   );
-  app.get('/api/backlog', async () => dashboard.getBacklog());
+  app.get('/api/backlog', async (request, reply) => {
+    reply.header('Vary', 'X-BWP-View, X-BWP-Keep').header('Cache-Control', 'private, no-store');
+    if (request.headers['x-bwp-view'] !== 'today') return dashboard.getBacklog();
+    const keep = request.headers['x-bwp-keep'];
+    const ids = typeof keep === 'string' ? keep.split(',') : [];
+    if (ids.length > 4) return reply.code(400).send({ error: '最多保留四部最近观看的动画。' });
+    return dashboard.getTodayBacklog(ids.map(id => parsePositiveInteger(id)));
+  });
   app.get('/api/held', async () => dashboard.getHeldSubjects());
   app.get<{ Querystring: { q?: string; year?: string } }>('/api/wishlist', async (request) =>
     dashboard.getWishlist(request.query.q ?? '', parseWishlistYear(request.query.year))

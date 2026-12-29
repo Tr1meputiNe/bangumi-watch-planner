@@ -49,6 +49,36 @@ describe('free backlog', () => {
     expect(data.estimatedCompletionDate).toBeNull();
   });
 
+  it('loads only six recent series and still returns edited cards after they finish or leave the top six', async () => {
+    for (let id = 1; id <= 15; id++) {
+      await repository.upsertSubject(subject(id));
+      await repository.replaceSubjectEpisodes(id, [episode(id)]);
+      await repository.setSubjectLastWatchedAt(id, new Date(Date.parse(watchedAt) + id * 1000).toISOString());
+    }
+    await repository.setSubjectLastWatchedAt(15, 'invalid');
+    await repository.setSubjectLastWatchedAt(14, null);
+    await repository.setSubjectState(13, { collectionType: 4, plannerMode: 'backlog', completedAt: null });
+    await repository.setSubjectState(12, { collectionType: 3, plannerMode: 'seasonal', completedAt: null });
+    await repository.setSubjectState(11, { collectionType: 2, plannerMode: 'backlog', completedAt: watchedAt });
+    await repository.setSubjectLastWatchedAt(9, (await repository.getSubject(10))!.lastWatchedAt!);
+    const service = createDashboardService({ auth, client: client(), repository });
+    const full = await service.getBacklog();
+    const readAll = vi.spyOn(repository, 'listSubjectsByMode');
+    const today = await service.getTodayBacklog([]);
+    expect(readAll).not.toHaveBeenCalled();
+    expect(today.recent.map(row => row.id)).toEqual([9, 10, 8, 7, 6, 5]);
+    expect(today.recent.map(row => row.id)).toEqual(full.recent?.map(row => row.id));
+    expect(today.recent[0].progressEpisodes).toEqual([episode(9)]);
+    expect(today.recent[0]).not.toHaveProperty('mainEpisodes');
+    expect(today.recent[0]).not.toHaveProperty('unwatchedMainEpisodes');
+    expect(today.active).toEqual([]);
+    expect(today.completed).toEqual([]);
+    const edited = await service.getTodayBacklog([1, 11, 12, 13]);
+    expect(edited.active.map(row => row.id)).toEqual([1]);
+    expect(edited.completed.map(row => row.id)).toEqual([11]);
+    expect(edited.recent).toEqual(today.recent);
+  });
+
   it('persists a real watch time without promoting metadata, undo, or collection edits', async () => {
     await repository.upsertSubject(subject(1));
     await repository.replaceSubjectEpisodes(1, [episode(1)]);

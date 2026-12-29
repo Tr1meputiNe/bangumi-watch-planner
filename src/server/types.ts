@@ -218,6 +218,15 @@ export type BacklogTaskRow = {
   episode: EpisodeRow;
 };
 
+export type TodaySubject = DashboardSubjectSummary & { progressEpisodes: EpisodeRow[]; mainEpisodes?: EpisodeRow[] };
+
+export type TodayBacklog = {
+  recent: TodaySubject[];
+  // Edited cards outside the recent list stay in place until Today is closed.
+  active: TodaySubject[];
+  completed: TodaySubject[];
+};
+
 export type BacklogData = {
   recent?: DashboardSubject[];
   today: string;
@@ -486,6 +495,7 @@ export type OAuthManager = {
 export type DashboardService = {
   getDashboard(): Promise<DashboardData>;
   getSubjectEpisodes(subjectId: number): Promise<EpisodeRow[]>;
+  getTodayBacklog(keep: number[]): Promise<TodayBacklog>;
   getBacklog(): Promise<BacklogData>;
   getHeldSubjects(): Promise<DashboardSubject[]>;
   getWishlist(query: string, year: number | null | 'unknown'): Promise<WishlistData>;

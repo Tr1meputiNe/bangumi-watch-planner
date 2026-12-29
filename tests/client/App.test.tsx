@@ -470,6 +470,69 @@ describe('App', () => {
     }
   });
 
+  it('requests the full library only on opening it and never replaces it with a late Today response', async () => {
+    const requests: string[] = [];
+    let finishToday!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = input.toString();
+      if (path === '/api/auth/status') return Response.json({ authenticated: true, username: 'test' });
+      if (path === '/api/dashboard') return Response.json(dashboard);
+      if (path === '/api/sync/status') return Response.json({ state: 'idle' });
+      if (path === '/api/backlog') {
+        const view = new Headers(init?.headers).get('x-bwp-view') ?? 'full';
+        requests.push(view);
+        if (view === 'today') return new Promise<Response>(resolve => { finishToday = resolve; });
+        return Response.json({ ...emptyBacklog, active: [{ ...dashboard.subjects[0], nameCn: '片库独有' }] });
+      }
+      throw new Error('Unexpected request ' + path);
+    }));
+    render(<App />);
+    await waitFor(() => expect(requests).toEqual(['today']));
+    await userEvent.click(screen.getByRole('button', { name: '全部补番' }));
+    expect(await screen.findByText('片库独有')).toBeInTheDocument();
+    await act(async () => { finishToday(Response.json({ recent: [], active: [], completed: [] })); });
+    expect(screen.getByText('片库独有')).toBeInTheDocument();
+    expect(requests).toEqual(['today', 'full']);
+  });
+
+  it('keeps a completed Today card through undo and clears its pinned IDs when leaving Today', async () => {
+    let finished = false;
+    const reads: (string | null)[] = [];
+    const episode = { ...dashboard.pendingEpisodes[0], id: 77, subjectId: 7 };
+    const series = { ...dashboard.subjects[0], id: 7, nameCn: '一集旧番', eps: 1, nextEpisode: episode, progressEpisodes: [episode] };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = input.toString();
+      if (path === '/api/auth/status') return Response.json({ authenticated: true, username: 'test' });
+      if (path === '/api/dashboard') return Response.json(dashboard);
+      if (path === '/api/sync/status') return Response.json({ state: 'idle' });
+      if (path === '/api/backlog') {
+        const headers = new Headers(init?.headers);
+        if (headers.get('x-bwp-view') !== 'today') return Response.json(emptyBacklog);
+        const keep = headers.get('x-bwp-keep');
+        reads.push(keep);
+        return Response.json({ active: [], recent: finished ? [] : [series], completed: finished && keep === '7'
+          ? [{ ...series, nextEpisode: null, progressEpisodes: [{ ...episode, collectionType: 2 }] }] : [] });
+      }
+      if (path === '/api/episodes/77/watched' || path === '/api/episodes/77/unwatched') {
+        finished = path.endsWith('/watched');
+        return new Response(null, { status: 204 });
+      }
+      throw new Error('Unexpected request ' + path);
+    }));
+    render(<App />);
+    const recent = within(await screen.findByLabelText('接着看'));
+    const grid = await recent.findByLabelText('一集旧番集数进度');
+    await userEvent.click(recent.getByRole('button', { name: '已看' }));
+    expect(await recent.findByText('已看完')).toBeInTheDocument();
+    expect(recent.getByLabelText('一集旧番集数进度')).toBe(grid);
+    await userEvent.click(screen.getByRole('button', { name: '撤销' }));
+    await waitFor(() => expect(recent.queryByText('已看完')).not.toBeInTheDocument());
+    expect(recent.getByLabelText('一集旧番集数进度')).toBe(grid);
+    await userEvent.click(screen.getByRole('tab', { name: '追番' }));
+    await userEvent.click(screen.getByRole('tab', { name: '今日' }));
+    await waitFor(() => expect(reads).toEqual([null, '7', '7', null]));
+  });
+
   it('opens today with seasonal episodes and automatic recent viewing, without backlog tasks', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = input.toString();
@@ -600,30 +663,35 @@ describe('App', () => {
     expect(screen.getByRole('button', { name: '立即同步' })).toBeEnabled();
   });
 
-  it('does not retry a failed lazy view load until the user asks', async () => {
-    let backlogRequests = 0;
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+  it('retries failed Today and full-library reads only on request and keeps both views independent', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
-      if (url === '/api/auth/status') {
-        return Response.json({ authenticated: true, username: 'sai', nickname: 'Sai', lastSyncAt: dashboard.lastSyncAt });
-      }
+      if (url === '/api/auth/status') return Response.json({ authenticated: true, username: 'sai' });
       if (url === '/api/dashboard') return Response.json(dashboard);
-      if (url === '/api/sync/status') return Response.json({ ...runningSyncStatus(), state: 'idle' });
+      if (url === '/api/sync/status') return Response.json({ state: 'idle' });
       if (url === '/api/backlog') {
-        backlogRequests += 1;
-        return Response.json({ error: '补番加载失败' }, { status: 502 });
+        const view = new Headers(init?.headers).get('x-bwp-view') ?? 'full';
+        requests.push(view);
+        if (requests.filter(item => item === view).length === 1) {
+          return Response.json({ error: '补番加载失败' }, { status: 502 });
+        }
+        return Response.json(emptyBacklog);
       }
       throw new Error(`Unexpected request ${url}`);
     }));
 
     render(<App />);
-
-    expect(await within(await screen.findByLabelText('接着看')).findByText('补番加载失败')).toBeInTheDocument();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(backlogRequests).toBe(1);
+    const recent = within(await screen.findByLabelText('接着看'));
+    await recent.findByText('补番加载失败');
+    expect(requests).toEqual(['today']);
+    await userEvent.click(recent.getByRole('button', { name: '重试观看记录' }));
+    expect(await recent.findByText(/暂无最近观看/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('tab', { name: '补番' }));
-    await userEvent.click(screen.getByRole('button', { name: '重试补番片库' }));
-    await waitFor(() => expect(backlogRequests).toBe(2));
+    const retry = await screen.findByRole('button', { name: '重试补番片库' });
+    expect(requests).toEqual(['today', 'today', 'full']);
+    await userEvent.click(retry);
+    await waitFor(() => expect(requests).toEqual(['today', 'today', 'full', 'full']));
   });
 
   it('keeps cached controls usable while background sync runs, then refreshes', async () => {
