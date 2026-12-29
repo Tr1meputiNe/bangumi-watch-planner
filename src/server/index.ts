@@ -92,7 +92,8 @@ const app = buildApp({
       await repository.setSetting('oauth_client_secret', clientSecret);
     }
   },
-  staticRoot: existsSync(staticRoot) ? staticRoot : null,
+  // In development Vite serves the current UI, even when a previous dist/ is present.
+  staticRoot: !process.argv.includes('--api-only') && existsSync(staticRoot) ? staticRoot : null,
   logger: true,
   apiToken,
   afterOAuthUserLoaded: async () => {

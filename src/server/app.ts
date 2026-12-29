@@ -73,8 +73,12 @@ export function buildApp({
       }
     }
     if (!request.url.startsWith('/api/')) return;
+    const writing = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method);
+    const headerToken = request.headers['x-bwp-token'];
     const clientBuild = request.headers['x-bwp-build'];
-    if (clientBuild && page?.buildId && clientBuild !== page.buildId) {
+    // Old browser tabs share the new session cookie but do not send a build ID.
+    const browserWrite = writing && request.headers.origin && headerToken !== apiToken;
+    if (page?.buildId && (clientBuild || browserWrite) && clientBuild !== page.buildId) {
       return reply.code(409).send({ error: '后台服务已更新，请刷新页面后重试。' });
     }
     if (!apiToken) return;
@@ -84,9 +88,8 @@ export function buildApp({
       }
       return;
     }
-    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return;
+    if (!writing) return;
 
-    const headerToken = request.headers['x-bwp-token'];
     const cookieToken = parseCookieValue(request.headers.cookie, API_TOKEN_COOKIE);
     if (headerToken !== apiToken && cookieToken !== apiToken) {
       return reply.code(403).send({ error: 'Invalid local API token' });

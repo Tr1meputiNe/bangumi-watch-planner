@@ -18,10 +18,14 @@ describe('HTTP API', () => {
       const change = { method: 'POST' as const, url: '/api/episodes/1/watched' };
       const headers = { cookie: 'bwp_token=test-token', 'x-bwp-build': 'b'.repeat(64) };
       expect((await app.inject({ ...change, headers })).statusCode).toBe(409);
+      const oldTab = { origin: 'http://localhost', cookie: headers.cookie };
+      expect((await app.inject({ ...change, headers: oldTab })).statusCode).toBe(409);
       expect(markEpisodeWatched).not.toHaveBeenCalled();
       headers['x-bwp-build'] = 'a'.repeat(64);
       expect((await app.inject({ ...change, headers })).statusCode).toBe(204);
       expect(markEpisodeWatched).toHaveBeenCalledExactlyOnceWith(1);
+      const apiClient = { origin: 'http://localhost', 'x-bwp-token': 'test-token' };
+      expect((await app.inject({ ...change, headers: apiClient })).statusCode).toBe(204);
       writeFileSync(join(staticRoot, 'index.html'), 'replacement');
       const response = await app.inject('/api/auth/status');
       expect(response.headers['x-bwp-client']).toBe(createHash('sha256').update(page).digest('hex'));
