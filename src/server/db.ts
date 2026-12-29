@@ -65,8 +65,17 @@ export type Repository = SyncRepository & {
 export function createRepository(dbPath: string): Repository {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
+  try {
+    db.pragma('journal_mode = WAL');
+    db.pragma('foreign_keys = ON');
+    return db.transaction(initializeRepository)(db);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function initializeRepository(db: Database.Database): Repository {
   migrate(db);
 
   const operationQuery = `select id, resource_key as resourceKey, kind, payload, rollback, attempts, state,

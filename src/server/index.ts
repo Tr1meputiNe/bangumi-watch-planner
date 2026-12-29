@@ -14,6 +14,7 @@ import { createQbRssClient, createRssDownloads } from './rss-downloads.js';
 import { createMikanLookup } from './mikan.js';
 import { createMediaLibrary } from './media.js';
 import { startScheduler } from './scheduler.js';
+import { syncAnimeCollections } from './sync.js';
 
 const config = loadConfig();
 const apiToken = randomBytes(32).toString('base64url');
@@ -46,10 +47,19 @@ const client = createBangumiClient({
   userAgent: config.userAgent
 });
 
+const calibrationKey = 'sync_calibration_weekly_v2';
 const dashboard = createDashboardService({
   auth,
   client,
-  repository
+  repository,
+  async syncCollections(input) {
+    const result = await syncAnimeCollections(input);
+    // A full sync after login or recovery also satisfies this upgrade's calibration.
+    if (result.mode === 'full' && !result.subjectsFailed) {
+      await repository.setSetting(calibrationKey, new Date().toISOString());
+    }
+    return result;
+  }
 });
 const staticRoot = resolve(process.cwd(), 'dist/client');
 
@@ -110,11 +120,9 @@ async function start() {
   });
   dashboard.resumePendingOperations();
 
-  const calibrationKey = 'sync_calibration_incremental_v1';
   void auth.getAuthStatus().then(async (status) => {
     if (!status.authenticated || await repository.getSetting(calibrationKey)) return;
     await dashboard.syncNow('full');
-    await repository.setSetting(calibrationKey, new Date().toISOString());
   }).catch(() => undefined);
 }
 
