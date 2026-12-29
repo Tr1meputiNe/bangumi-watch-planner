@@ -1,7 +1,8 @@
-import { mkdtemp, mkdir, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, symlink, rename, realpath, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMediaLibrary } from '../../src/server/media.js';
 import { createQbRssClient, createRssDownloads } from '../../src/server/rss-downloads.js';
 
 const feed = 'https://mikanime.tv/RSS/Bangumi?bangumiId=3964';
@@ -560,7 +561,7 @@ describe('one-shot download of all episodes', () => {
 
 describe('qBittorrent 5.2 WebUI', () => {
   let root: string;
-  beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'bwp-qb-')); });
+  beforeEach(async () => { root = await mkdtemp(join(await realpath(tmpdir()), 'bwp-qb-')); });
   afterEach(async () => { await rm(root, { recursive: true, force: true }); });
   it('checks only Mikan metadata for unlabelled MKV file names and ignores oversized data', async () => {
     const send = vi.fn<typeof fetch>()
@@ -603,6 +604,70 @@ describe('qBittorrent 5.2 WebUI', () => {
     const qb = createQbRssClient({ url: 'http://127.0.0.1:9183', username: 'demo', password: 'demo', mediaRoot: root }, send);
     return { calls, qb, task, tasks, savePath };
   }
+  function managedFeed() {
+    const { qb, task, tasks, calls, savePath } = api();
+    const { repository } = fixture();
+    const settings = new Map<string, string>();
+    const repo = { ...repository, getSetting: async (k: string) => settings.get(k) ?? null,
+      setSetting: async (k: string, v: string) => { settings.set(k, v); } };
+    const article = release('Example [02] [CHS]', 'b'.repeat(40), -5);
+    qb.items = async () => [{ url: feed, articles: [article] }];
+    qb.assertReady = async () => {};
+    qb.metadata = undefined;
+    const restart = (minutes = 0) => createRssDownloads(repo, qb, () => start + minutes * 60_000);
+    const adds = () => calls.filter(c => c.path === 'torrents/add').length;
+    return { qb, task, tasks, savePath, repo, restart, article, adds };
+  }
+
+  it('cannot recreate an unavailable indexed root from a poll or send a new episode to a replacement directory', async () => {
+    const { qb, task, tasks, savePath, repo, restart, article, adds } = managedFeed();
+    await mkdir(savePath, { recursive: true });
+    await writeFile(task.content_path, 'original');
+    tasks.push({ ...task, state: 'stalledUP', progress: 1 });
+    const media = createMediaLibrary(repo, qb, { root });
+    const [original] = (await media.list()).files;
+    tasks.length = 0;
+    await restart().save(40, { ...subscription, backfill: true });
+    const old = root + '-detached';
+    await rename(root, old);
+    try {
+      await expect(restart().poll()).rejects.toMatchObject({ statusCode: 502 });
+      await expect(readdir(root)).rejects.toMatchObject({ code: 'ENOENT' });
+      await mkdir(join(root, '40', '912'), { recursive: true });
+      await expect(restart().download(40, article.id)).rejects.toMatchObject({ statusCode: 409 });
+      expect((await media.list()).files).toEqual([]);
+      expect(adds()).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rename(old, root);
+    }
+    expect((await createMediaLibrary(repo, qb, { root }).list()).files).toEqual([original]);
+    expect(await restart().download(40, article.id)).toBe('pending');
+    expect(adds()).toBe(1);
+  });
+
+  it('creates a fresh root once but never clears a pending reservation against a same-path replacement', async () => {
+    const { qb, restart, article, adds } = managedFeed();
+    await rm(root, { recursive: true });
+    await restart().save(40, { ...subscription, enabled: false });
+    expect(await restart().download(40, article.id)).toBe('pending');
+    const old = root + '-original';
+    await rename(root, old);
+    try {
+      qb.items = async () => [{ url: feed, articles: [article, release('Example [01] CHS', hash, -5)] }];
+      await expect(restart().download(40, hash)).rejects.toMatchObject({ statusCode: 409 });
+      await expect(readdir(root)).rejects.toMatchObject({ code: 'ENOENT' });
+      await mkdir(join(root, '40', '912'), { recursive: true });
+      await expect(restart().download(40, hash)).rejects.toMatchObject({ statusCode: 409 });
+      await expect(restart(10).recheck(40, feed, 912, article.id)).rejects.toMatchObject({ statusCode: 409 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rename(old, root);
+    }
+    await restart(10).recheck(40, feed, 912, article.id);
+    expect(adds()).toBe(1);
+  });
+
   it('binds official group names and timestamps by Mikan id and hash without sending the WebUI cookie', async () => {
     const get = vi.fn<typeof fetch>(async (input, init) => {
       expect(input).toBe('https://mikanani.me/api/v1/bangumi/3964/episodes');

@@ -334,6 +334,51 @@ describe('managed media', () => {
     await expect(restored.open(revoked.id)).rejects.toMatchObject({ statusCode: 404 });
   });
 
+  it.each(['indexed', 'legacy'])('ignores replacement content and new episode folders after a root swap (%s)', async format => {
+    const { root, folder, path, repo, qb, id } = await fixture();
+    const key = 'planner_media_v1';
+    if (format === 'legacy') {
+      const rows = JSON.parse((await repo.getSetting(key))!);
+      delete rows[0].rootId;
+      await repo.setSetting(key, JSON.stringify(rows));
+    }
+    const before = await repo.getSetting(key);
+    const old = root + '-detached';
+    await rename(root, old);
+    try {
+      await mkdir(join(root, '1', '102'), { recursive: true });
+      const fresh = createMediaLibrary(repo, qb, { root });
+      expect((await fresh.list()).files).toEqual([]);
+      expect(await repo.getSetting(key)).toBe(before);
+      await mkdir(folder, { recursive: true });
+      await writeFile(path, 'other disk');
+      expect((await fresh.list()).files).toEqual([]);
+      await expect(fresh.open(id)).rejects.toMatchObject({ statusCode: 404 });
+      expect(await repo.getSetting(key)).toBe(before);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rename(old, root);
+    }
+    qb.tasks.mockResolvedValue([]);
+    expect((await createMediaLibrary(repo, qb, { root }).list()).files).toMatchObject([{ id, ready: true }]);
+    expect(JSON.parse((await repo.getSetting(key))!)[0].rootId).toBeTruthy();
+  });
+
+  it('adopts a moved original by file identity and drops an individually removed file on the known root', async () => {
+    const { root, path, repo, qb, id } = await fixture();
+    const old = root + '-previous';
+    cleanup.push(() => rm(old, { recursive: true, force: true }));
+    await rename(root, old);
+    await mkdir(root);
+    await rename(join(old, '1'), join(root, '1'));
+    qb.tasks.mockResolvedValue([]);
+    const fresh = createMediaLibrary(repo, qb, { root });
+    expect((await fresh.list()).files).toMatchObject([{ id, ready: true }]);
+    await rm(path);
+    expect((await fresh.list()).files).toEqual([]);
+    expect(await repo.getSetting('planner_media_v1')).toBe('[]');
+  });
+
   it('does not resurrect a previously finished task that became partial while the root was unavailable', async () => {
     const { root, media, repo, qb, task, id } = await fixture();
     const old = root + '-detached';

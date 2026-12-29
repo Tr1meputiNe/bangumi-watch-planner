@@ -1,11 +1,11 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { constants, type Stats } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath, rename } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, extname, join, relative, resolve, sep } from 'node:path';
-import { z } from 'zod';
 import { displaySubjectName, episodeProgress } from '../shared/format.js';
 import type { MediaFile, MediaLibrary } from '../shared/media.js';
+import { identity, indexKey, readMediaIndex, rootIdentity, underRoot, verifiedRootId, type RecordRow } from './media-index.js';
 import { createVlcLibrary } from './vlc-library.js';
 import type { QbTask } from './rss-downloads.js';
 import type { SyncRepository } from './types.js';
@@ -30,33 +30,15 @@ const taskLabels = new Map([
   ['queuedDL', '排队中'], ['downloading', '下载中'], ['forcedDL', '下载中'], ['stalledDL', '等待资源'],
   ['metaDL', '获取元数据'], ['forcedMetaDL', '获取元数据'], ['moving', '移动中'], ['allocating', '分配空间']
 ]);
-const completed = z.array(z.object({
-  id: z.string(), hash: z.string(), path: z.string(), subjectId: z.number().int().positive(), episodeId: z.number().int().positive()
-}));
-type RecordRow = z.infer<typeof completed>[number];
-const indexKey = 'planner_media_v1';
 const unavailable = () => Object.assign(new Error('文件不存在、已更换或尚未下载完成。'), { statusCode: 404 });
 const conflict = (message: string) => Object.assign(new Error(message), { statusCode: 409 });
 const mime = (path: string) => videoTypes[extname(path).toLowerCase()];
-function identity(path: string, stat: Stats) {
-  return createHash('sha256').update(JSON.stringify([path, stat.dev, stat.ino, stat.size, stat.mtimeMs])).digest('hex');
-}
-
 function completeTask(task: QbTask) {
   return task.progress >= 1 && /^(uploading|stoppedUP|pausedUP|queuedUP|stalledUP|forcedUP)$/i.test(task.state);
 }
 
 function ownsPath(task: QbTask, folder: string, path: string) {
   return task.savePath === folder && (path === task.contentPath || path.startsWith(task.contentPath + sep));
-}
-
-// An unmounted volume can leave an empty directory. Check only previously indexed subjects.
-async function hasIndexedFolder(root: string, saved: RecordRow[]) {
-  for (const id of new Set(saved.map(row => row.subjectId))) {
-    const path = join(root, String(id));
-    if (await realpath(path).catch(() => '') === path && (await lstat(path).catch(() => null))?.isDirectory()) return true;
-  }
-  return false;
 }
 
 async function inspect(path: string, base: string) {
@@ -113,8 +95,8 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
   }
   async function scan(): Promise<MediaLibrary> {
     const tasks = await qb.tasks().catch(() => null);
-    const stored = (await repo.getSetting(indexKey)) ?? '[]';
-    const saved = completed.parse(JSON.parse(stored));
+    const { stored, saved } = await readMediaIndex(repo);
+    const rootId = await verifiedRootId(root, saved);
     const records: RecordRow[] = [];
     const next = new Map<string, Entry>();
     const files: MediaFile[] = [];
@@ -134,11 +116,11 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
       if (!details) return;
       const file: MediaFile = { ...details, ...checked, filename: basename(path), ready: true, progress: 1 };
       next.set(file.id, { hash, path, file });
-      records.push({ ...row, id: file.id });
+      records.push({ ...row, id: file.id, rootId });
       files.push(file);
     }
     const active = new Map(tasks?.map(task => [task.hash, task]));
-    for (const row of saved) if (!active.has(row.hash)) await add(row);
+    for (const row of saved) if (rootId && !active.has(row.hash)) await add(row);
     for (const task of tasks ?? []) {
       const ids = relative(root, task.savePath).split(sep);
       if (ids.length !== 2 || !ids.every(n => /^[1-9]\d*$/.test(n) && Number.isSafeInteger(+n))) continue;
@@ -151,16 +133,16 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
           filename: basename(task.name), taskStatus: taskLabels.get(task.state) ?? '未就绪' });
         continue;
       }
+      if (!rootId) continue;
       const candidates = await videos(task.contentPath, task.savePath);
       if (candidates.length === 1) await add({ id: '', hash: task.hash, subjectId, episodeId, path: candidates[0] });
     }
     // Preserve the index and verified clones during a root outage. Only freshly inspected files enter the player.
-    const rootOffline = !records.length && saved.length > 0 && !await hasIndexedFolder(root, saved);
-    if (rootOffline) {
+    if (!rootId) {
       for (const row of saved) {
         const task = active.get(row.hash);
         const folder = base(row.subjectId, row.episodeId);
-        if (!row.path.startsWith(folder + sep) || resolve(row.path) !== row.path) continue;
+        if (!underRoot(root, row)) continue;
         if (task) {
           const missing = task.state === 'missingFiles' && task.progress === 1;
           if (!ownsPath(task, folder, row.path) || (!completeTask(task) && !missing)) continue;
@@ -168,12 +150,16 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
         if (await info(row.subjectId, row.episodeId)) records.push(row);
       }
     }
-    const serialized = rootOffline && records.length === saved.length ? stored : JSON.stringify(records);
+    if (rootId && await rootIdentity(root) !== rootId) {
+      entries.clear();
+      throw conflict('媒体目录发生变化，请刷新。');
+    }
+    const serialized = !rootId && records.length === saved.length ? stored : JSON.stringify(records);
     if (tasks && serialized !== stored) await repo.setSetting(indexKey, serialized);
     entries.clear();
     for (const [key, value] of next) entries.set(key, value);
     if (tasks) {
-      await updateVlc(rootOffline ? records.map(row => row.id) : []);
+      await updateVlc(rootId ? [] : records.map(row => row.id));
     } else if (vlc && options.webdav) {
       lastExport = '';
       webdavPaths = entries.size

@@ -2,6 +2,7 @@ import { lstat, mkdir, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isValidDate, todayInShanghai } from '../shared/date.js';
 import { episodeProgress } from '../shared/format.js';
+import { readMediaIndex, rootIdentity, verifiedRootId } from './media-index.js';
 import { readMikanData } from './mikan.js';
 import { bindingSchema, chooseRelease, containsMkvFile, episodeNumber, hasChineseSubtitles, matchesTitle, withMetadata, type Article, type Release } from './rss-releases.js';
 import { z } from 'zod';
@@ -17,6 +18,7 @@ const jobSchema = z.object({
   episodeId: z.number().int().positive().optional(),
   auto: z.boolean(),
   sent: z.boolean(),
+  pendingRoot: z.object({ path: z.string(), id: z.string() }).optional(),
   // A number is an asynchronous receipt, null is confirmed. Older records have no receipt type.
   pendingSince: z.number().nullable().optional()
 });
@@ -95,8 +97,9 @@ function allFeeds(tree: unknown): Feed[] {
 }
 
 type QbConfig = { url: string; username: string; password: string; mediaRoot?: string };
-type Target = { subjectId: number; episodeId: number };
+type Target = { subjectId: number; episodeId: number; rootId?: string };
 type QbApi = {
+  readonly mediaRoot?: string;
   managed?: boolean;
   occupiedEpisodes?(subjectId: number): Promise<Set<number>>;
   items(): Promise<Feed[]>;
@@ -132,13 +135,14 @@ async function checkDirectory(root: string, target: Target, create = true) {
   const parts = [target.subjectId, target.episodeId];
   if (!parts.every((id) => Number.isSafeInteger(id) && id > 0)) throw failure('缺少有效单集编号。', 400);
   let folder = root;
-  if (create) await mkdir(root, { recursive: true, mode: 0o700 });
-  const realRoot = await realpath(root);
-  if ((await lstat(root)).isSymbolicLink()) throw failure('媒体目录不能是符号链接。', 409);
+  const rootId = await rootIdentity(root);
+  if (!rootId || (target.rootId && rootId !== target.rootId)) throw failure('媒体目录不可用或已更换。', 409);
   for (const id of parts) {
     folder = join(folder, String(id));
-    if (create) await mkdir(folder, { recursive: true, mode: 0o700 });
-    if (!(await lstat(folder)).isDirectory() || await realpath(folder) !== join(realRoot, relative(root, folder))) {
+    if (create) await mkdir(folder, { mode: 0o700 }).catch(error => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    if (!(await lstat(folder)).isDirectory() || await realpath(folder) !== folder) {
       throw failure('下载目录与配置不一致。', 409);
     }
   }
@@ -231,11 +235,13 @@ export function createQbRssClient(config: QbConfig, send: typeof fetch = fetch):
 
   return {
     managed: Boolean(root),
+    mediaRoot: root,
     verifyEmpty: root ? async (url, target) => {
       const folder = await checkDirectory(root, target, false).catch(() => {
         throw failure('无法确认原下载目录为空，已保留记录。', 409);
       });
       if (await checkTasks(folder, url)) throw failure('已找到下载任务，请刷新条目。', 409);
+      if (target.rootId && await rootIdentity(root) !== target.rootId) throw failure('媒体目录发生变化，已保留记录。', 409);
     } : undefined,
     occupiedEpisodes: root ? async (subjectId) => {
       const folder = join(root, String(subjectId));
@@ -308,6 +314,7 @@ export function createQbRssClient(config: QbConfig, send: typeof fetch = fetch):
         const destination = join(root, String(target.subjectId), String(target.episodeId));
         if (await checkTasks(destination, urls)) return;
         form.savepath = await checkDirectory(root, target);
+        if (target.rootId && await rootIdentity(root) !== target.rootId) throw failure('媒体目录发生变化，请刷新。', 409);
         Object.assign(form, { tags: plannerTag, autoTMM: 'false', useDownloadPath: 'false', stopped: 'false', contentLayout: 'Original' });
       }
       const response = await call('torrents/add', form);
@@ -448,10 +455,21 @@ export function createRssDownloads(
       })
     };
   }
+  async function destination(bindings: Record<string, Stored>, subjectId: number, episodeId: number, recheck?: Job): Promise<Target> {
+    const root = qb.mediaRoot;
+    if (!root) return { subjectId, episodeId };
+    const { saved } = await readMediaIndex(repository);
+    // Before the first completed file, another pending receipt can still identify this mount.
+    const expected = recheck?.pendingRoot?.id ?? (!saved.length
+      ? Object.values(bindings).flatMap(b => b.jobs).find(job => job.pendingRoot?.path === root)?.pendingRoot?.id : undefined);
+    const rootId = await verifiedRootId(root, saved, !recheck && !expected);
+    if (!rootId || (expected && rootId !== expected)) throw failure('媒体目录不可用或已更换，请连接原磁盘后重试。', 409);
+    return { subjectId, episodeId, rootId };
+  }
   async function send(bindings: Record<string, Stored>, job: Job, row: EpisodeRow) {
-    const receipt = qb.managed
-      ? await qb.addTorrent(job.url, { subjectId: row.subjectId, episodeId: row.id })
-      : await qb.addTorrent(job.url);
+    const target = qb.managed ? await destination(bindings, row.subjectId, row.id) : undefined;
+    const receipt = target ? await qb.addTorrent(job.url, target) : await qb.addTorrent(job.url);
+    if (receipt === 'pending' && target?.rootId && qb.mediaRoot) job.pendingRoot = { path: qb.mediaRoot, id: target.rootId };
     job.sent = true;
     job.pendingSince = receipt === 'pending' ? clock() : null;
     await write(bindings);
@@ -625,7 +643,7 @@ export function createRssDownloads(
           throw failure('待确认记录已变化或仍在等待，请稍后刷新条目。', 409);
         }
         // This action never adds a torrent. Like a deliberate removal, it also blocks automatic backfill.
-        await qb.verifyEmpty(job.url, { subjectId, episodeId: job.episodeId });
+        await qb.verifyEmpty(job.url, await destination(bindings, subjectId, job.episodeId, job));
         releaseEpisode(binding, job.episodeId, job.episode);
         await write(bindings);
       });
