@@ -5,6 +5,7 @@ import type { BacklogData, DashboardSubject } from '../../server/types.js';
 import { displayEpisodeTitle, displaySubjectName, episodeProgress } from '../../shared/format.js';
 import WatchProgressGrid from '../WatchProgressGrid.js';
 import CoverImage from '../CoverImage.js';
+import { formatTaskProgress } from '../../shared/media.js';
 import { useMedia } from '../Media.js';
 import '../backlog.css';
 
@@ -318,7 +319,7 @@ function SubjectProgressPanel({ subject, panelId, closing, disabled, busyAction,
           </button>}
           <button type="button" className="secondary" onClick={() => media.manage(subject.id)}>
             <HardDrive size={16} />{media.canManage === false ? '本地文件' :
-              file && !file.ready ? '下载中 ' + Math.floor(file.progress * 100) + '%' : '下载与本地文件'}
+              file && !file.ready ? formatTaskProgress(file) : '下载与本地文件'}
           </button>
         </div>}
         {episodes.length > 0 || subject.eps > 0 ? (

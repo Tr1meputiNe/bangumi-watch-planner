@@ -70,6 +70,18 @@ describe('MediaProvider', () => {
     expect(screen.queryByText(/zFuse|WebDAV|IINA|PotPlayer|保存原文件/)).toBeNull();
   });
 
+  it('keeps paused and missing tasks out of the active download count and playback actions', async () => {
+    setup([{ ...file, ready: false, taskStatus: '文件缺失' },
+      { ...file, id: 'second', episode: 3, episodeId: 103, ready: false, progress: 0.47, taskStatus: '已暂停' }]);
+    fireEvent.click(screen.getByText('本地文件'));
+    const toggle = await screen.findByRole('button', { name: /新番/ });
+    expect(toggle).toHaveTextContent('2 个未就绪');
+    fireEvent.click(toggle);
+    expect(screen.getByText(/文件缺失 100%/)).toBeInTheDocument();
+    expect(screen.getByText(/已暂停 47%/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /播放|移除/ })).toBeNull();
+  });
+
   it('collapses series by subject id and sorts each group by episode, including downloads and duplicate versions', async () => {
     const { calls } = setup([
       { ...file, id: 'ten', episode: 10, episodeId: 110 },

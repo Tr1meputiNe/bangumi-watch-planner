@@ -8,6 +8,7 @@ import { displayEpisodeTitle, displaySubjectName, episodeProgress } from '../sha
 import { dismissReminder, markUnwatched, markWatched, markWatchedThrough, snoozeReminderUntilTomorrow, undoWatchedThrough } from './api.js';
 import WatchProgressGrid, { formatEpisodeProgress } from './WatchProgressGrid.js';
 import CoverImage from './CoverImage.js';
+import { formatTaskProgress } from '../shared/media.js';
 import { useMedia } from './Media.js';
 import { groupEpisodes } from './groupEpisodes.js';
 import { motionStyle } from './motion.js';
@@ -297,7 +298,6 @@ function TodayCard({ batch, large, index, media, disabled, markingId, onMark, on
   const pending = markingId === card.id;
   const { file, name, number, recent } = card;
   const ready = file?.ready;
-  const progress = file && !ready ? Math.round(100 * file.progress) : 0;
   const subtitle = card.title;
   const showTotal = recent && recent.eps >= number && recent.eps > 0 && recent.totalEpisodesKnown !== false;
   const regularCover = <CoverImage src={card.image} fallback={Array.from(name.trim())[0]} />;
@@ -337,7 +337,7 @@ function TodayCard({ batch, large, index, media, disabled, markingId, onMark, on
             <span>第 {number} 集</span>
             {(large || !media.available) && subtitle !== `第 ${number} 集` && <span className="today-subtitle" title={subtitle}>{subtitle}</span>}
             {!large && choose ? choose : ready ? <span><CircleCheck size={15} />已就绪</span> : file ?
-              <span><CloudDownload size={15} />下载中 {progress}%</span>
+              <span><CloudDownload size={15} />{formatTaskProgress(file)}</span>
               : card.time ? <span title={card.date}><CalendarClock size={15} /><time>{card.time}</time> 放送</span>
               : media.available ? <span>等待资源</span> : null}
           </div>
@@ -354,7 +354,7 @@ function TodayCard({ batch, large, index, media, disabled, markingId, onMark, on
         {!recent && more}
         {ready && !large && <span className="today-play-icon">{play}</span>}
         {recent && <span className="today-stamp">{card.finished ? '已看完' : `第 ${number} 集`}</span>}
-        {file && !ready && <span className="today-bar"><i style={{ width: progress + '%' }} /></span>}
+        {file && !ready && <span className="today-bar"><i style={{ width: file.progress * 100 + '%' }} /></span>}
       </div>
       {recent && <div className="today-caption">
         <div><a href={card.url} target="_blank" rel="noreferrer" title={name}>{name}</a>
@@ -382,7 +382,7 @@ function TodayCard({ batch, large, index, media, disabled, markingId, onMark, on
             {batch.map(item => <button key={item.id} type="button" className="watch-episode-button is-aired"
               disabled={disabled || (playing && !item.file?.ready)}
               aria-label={`${playing ? '播放' : '看到'}第 ${item.number} 集 · ${item.title}`}
-              title={item.file && !item.file.ready ? `${item.title} · 下载中 ${Math.round(item.file.progress * 100)}%` : item.title}
+              title={item.file && !item.file.ready ? `${item.title} · ${formatTaskProgress(item.file)}` : item.title}
               onClick={() => {
                 setPickerMode(null);
                 if (!playing) onThrough(item);

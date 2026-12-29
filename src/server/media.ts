@@ -24,6 +24,12 @@ const videoTypes: Record<string, string> = {
   '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime',
   '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.ts': 'video/mp2t', '.avi': 'video/x-msvideo'
 };
+const taskLabels = new Map([
+  ['error', '出错'], ['missingFiles', '文件缺失'], ['pausedDL', '已暂停'], ['stoppedDL', '已暂停'],
+  ['checkingUP', '校验中'], ['checkingDL', '校验中'], ['checkingResumeData', '校验中'],
+  ['queuedDL', '排队中'], ['downloading', '下载中'], ['forcedDL', '下载中'], ['stalledDL', '等待资源'],
+  ['metaDL', '获取元数据'], ['forcedMetaDL', '获取元数据'], ['moving', '移动中'], ['allocating', '分配空间']
+]);
 const completed = z.array(z.object({
   id: z.string(), hash: z.string(), path: z.string(), subjectId: z.number().int().positive(), episodeId: z.number().int().positive()
 }));
@@ -91,7 +97,7 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
     const snapshot = JSON.stringify([retained, [...entries.values()].map(({ file }) => [file.id, file.title, file.episode]).sort()]);
     if (snapshot === lastExport && Date.now() < nextCheck) return;
     try {
-      webdavPaths = await vlc.sync(entries.values(), retained);
+      webdavPaths = await vlc.sync(entries.values(), { retained });
       lastExport = snapshot;
       nextCheck = Date.now() + 5 * 60_000;
     } catch {
@@ -142,7 +148,7 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
       if (!details) continue;
       if (!completeTask(task)) {
         files.push({ ...details, id: 'task-' + task.hash, ready: false, progress: task.progress, size: task.size,
-          filename: basename(task.name) });
+          filename: basename(task.name), taskStatus: taskLabels.get(task.state) ?? '未就绪' });
         continue;
       }
       const candidates = await videos(task.contentPath, task.savePath);
@@ -163,10 +169,17 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
       }
     }
     const serialized = rootOffline && records.length === saved.length ? stored : JSON.stringify(records);
-    if (serialized !== stored) await repo.setSetting(indexKey, serialized);
+    if (tasks && serialized !== stored) await repo.setSetting(indexKey, serialized);
     entries.clear();
     for (const [key, value] of next) entries.set(key, value);
-    if (tasks || rootOffline) await updateVlc(rootOffline ? records.map(row => row.id) : []);
+    if (tasks) {
+      await updateVlc(rootOffline ? records.map(row => row.id) : []);
+    } else if (vlc && options.webdav) {
+      lastExport = '';
+      webdavPaths = entries.size
+        ? await vlc.sync(entries.values(), { readOnly: true }).catch(() => new Map())
+        : new Map();
+    }
     if (options.webdav) {
       for (const file of files) {
         const path = webdavPaths.get(file.id);

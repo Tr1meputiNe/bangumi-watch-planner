@@ -351,6 +351,47 @@ describe('managed media', () => {
     await expect(fresh.open(id)).rejects.toMatchObject({ statusCode: 404 });
   });
 
+  it('shows download status only to managers and never offers incomplete tasks for playback', async () => {
+    const { media, task, app, id } = await fixture();
+    for (const [state, taskStatus] of [
+      ['error', '出错'], ['missingFiles', '文件缺失'], ['pausedDL', '已暂停'], ['stoppedDL', '已暂停'],
+      ['checkingUP', '校验中'], ['checkingDL', '校验中'], ['queuedDL', '排队中'], ['downloading', '下载中'],
+      ['stalledDL', '等待资源'], ['metaDL', '获取元数据'], ['unknown', '未就绪']
+    ]) {
+      task.state = state;
+      expect((await media.list()).files).toMatchObject([{ ready: false, taskStatus }]);
+      await expect(media.open(id)).rejects.toMatchObject({ statusCode: 404 });
+      const viewer = await app.inject({ url: '/api/media', remoteAddress: '192.0.2.4', headers });
+      expect(viewer.json().files).toEqual([]);
+    }
+    task.state = 'stoppedUP';
+    expect((await media.list()).files).toMatchObject([{ id, ready: true }]);
+  });
+
+  it.skipIf(process.platform !== 'darwin')('revalidates exact WebDAV paths offline without recreating or modifying exports', async () => {
+    const { root, folder, qb, task, repo } = await fixture();
+    const vlcRoot = join(root, 'shared');
+    await mkdir(vlcRoot, { mode: 0o700 });
+    const options = { root, vlcRoot, webdav: { url: 'https://dav.invalid/', username: 'demo' } };
+    const contentPath = join(folder, 'another.mp4');
+    await writeFile(contentPath, 'another');
+    qb.tasks.mockResolvedValue([task, { ...task, hash: 'b'.repeat(40), contentPath }]);
+    const exported = (await createMediaLibrary(repo, qb, options).list()).files;
+    const originals = exported.map(file => join(vlcRoot, file.webdavPath!));
+    const write = vi.spyOn(repo, 'setSetting');
+    qb.tasks.mockRejectedValue(new Error('offline'));
+    const fresh = createMediaLibrary(repo, qb, options);
+    expect(await fresh.list()).toMatchObject({ online: false, files: exported });
+    await rm(originals[0]);
+    await writeFile(originals[1], 'unowned');
+    const offline = await fresh.list();
+    expect(offline.files).toHaveLength(2);
+    expect(offline.files.every(file => !file.webdavPath)).toBe(true);
+    await expect(readFile(originals[0])).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(originals[1], 'utf8')).toBe('unowned');
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('never serves a partial file, changed inode, symbolic link, hard link or ambiguous pack', async () => {
     const { media, id, path, folder, root, task, qb } = await fixture();
     task.progress = 0.5;

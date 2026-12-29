@@ -3,6 +3,7 @@ import { ArrowLeft, Check, ChevronDown, Copy, Download, ExternalLink, Folder, Ha
 import {
   getMedia, getPlaybackLink, markUnwatched, markWatched, mediaUrl, trashMedia, type MediaFile
 } from './api.js';
+import { formatTaskProgress } from '../shared/media.js';
 import { groupEpisodes } from './groupEpisodes.js';
 import SubjectRssPanel from './SubjectRssPanel.js';
 import './media.css';
@@ -178,7 +179,7 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
   }
 
   function renderFile(file: MediaFile, grouped: boolean) {
-    const status = !file.ready ? `下载中 ${Math.floor(file.progress * 100)}%`
+    const status = !file.ready ? formatTaskProgress(file)
       : file.watched ? '已看' : '已就绪';
     return <article key={file.id} className="media-row">
       <div>
@@ -192,7 +193,7 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
         <button type="button" onClick={() => play(file)} aria-label={'播放' + label(file)}><Play size={15} />播放</button>
         {canManage && <button type="button" className="ghost" aria-label={'移除' + label(file)}
           onClick={() => { setSelected([file]); setNotice(''); setFailed(''); }}><Trash2 size={16} /></button>}
-      </div> : <progress aria-label={label(file) + '下载进度'} value={file.progress} max="1" />}
+      </div> : <progress aria-label={label(file) + '下载进度'} aria-valuetext={status} value={file.progress} max="1" />}
     </article>;
   }
 
@@ -232,14 +233,15 @@ function LocalFiles({ subjectId, expanded, setExpanded, error, showDownloads }: 
         </section>;
         const open = expanded.includes(id);
         const count = new Set(group.map(file => file.episode)).size;
-        const downloading = group.filter(file => !file.ready).length;
+        const pending = group.filter(file => !file.ready);
+        const summary = pending.some(file => file.taskStatus && file.taskStatus !== '下载中') ? '未就绪' : '下载中';
         return <section key={id} className="media-series">
           <button className="media-series-toggle" type="button" aria-expanded={open}
             onClick={() => setExpanded(open ? expanded.filter(key => key !== id) : [...expanded, id])}>
             <Folder size={20} aria-hidden="true" />
             <span><strong>{title}</strong>
               <span className="media-caption">{count} 集 · {bytes(group.reduce((sum, file) => sum + file.size, 0))}
-                {downloading > 0 && ` · ${downloading} 个下载中`}</span>
+                {pending.length > 0 && ` · ${pending.length} 个${summary}`}</span>
             </span>
             <ChevronDown size={18} aria-hidden="true" />
           </button>

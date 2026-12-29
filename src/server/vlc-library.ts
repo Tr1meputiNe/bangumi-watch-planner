@@ -12,7 +12,7 @@ const key = 'planner_vlc_clones_v1';
 // descriptors. Pass names and metadata as JSON, never as shell commands.
 const cloneOnMac = String.raw`
 import ctypes, errno, itertools, json, os, stat, sys
-root, before, wanted, retained = json.load(sys.stdin)
+root, before, wanted, retained, read_only = json.load(sys.stdin)
 retained = set(retained)
 dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 clone = ctypes.CDLL(None, use_errno=True).fclonefileat
@@ -74,6 +74,13 @@ for old in before:
     if old['ownedFolder'] and 'folderId' not in old:
         owned[folder] = fid
         legacy.setdefault(folder, []).append(old)
+
+# The offline path ends here. Only current source ids with verified folders and file signatures qualify.
+if read_only:
+    verified = [old for key, old in current.items() if key in wanted and old.get('ownedFolder')
+                and old.get('folderId') and old.get('subjectId') == wanted[key]['subjectId']]
+    print(json.dumps(verified, separators=(',',':')))
+    sys.exit(0)
 
 def numbered(label):
     yield label
@@ -201,7 +208,9 @@ if errors: print(errors[0])
 
 export function createVlcLibrary(root: string, repository: Pick<SyncRepository, 'getSetting' | 'setSetting'>) {
   return {
-    async sync(entries: Iterable<Entry>, retained: string[] = []): Promise<Map<string, string>> {
+    async sync(entries: Iterable<Entry>, { retained = [], readOnly = false }: {
+      retained?: string[]; readOnly?: boolean;
+    } = {}): Promise<Map<string, string>> {
       if (process.platform !== 'darwin' || root === sep || resolve(root) !== root || await realpath(root) !== root) {
         throw new Error('VLC 目录必须是 Mac 上独立的真实绝对目录。');
       }
@@ -218,7 +227,7 @@ export function createVlcLibrary(root: string, repository: Pick<SyncRepository, 
       }
       const previous = await repository.getSetting(key) ?? '[]';
       if (!wanted.length && previous === '[]') return new Map();
-      const input = '[' + JSON.stringify(root) + ',' + previous + ',' + JSON.stringify(wanted) + ',' + JSON.stringify(retained) + ']';
+      const input = '[' + [JSON.stringify(root), previous, JSON.stringify(wanted), JSON.stringify(retained), readOnly].join(',') + ']';
       const [next, failure] = (await new Promise<string>((done, reject) => {
         // Keep nanosecond timestamps in the Python-generated JSON to avoid rounding them.
         const child = execFile('/usr/bin/python3', ['-I', '-S', '-c', cloneOnMac], {
@@ -226,7 +235,7 @@ export function createVlcLibrary(root: string, repository: Pick<SyncRepository, 
         }, (error, output) => error ? reject(error) : done(output.trim()));
         child.stdin?.on('error', reject).end(input);
       })).split('\n');
-      if (next !== previous) await repository.setSetting(key, next);
+      if (!readOnly && next !== previous) await repository.setSetting(key, next);
       if (failure) throw new Error('VLC 目录同步部分失败，系统错误 ' + failure);
       const exports: { id: string; folder: string; name: string }[] = JSON.parse(next);
       return new Map(exports.map(row => [row.id, row.folder + '/' + row.name]));
