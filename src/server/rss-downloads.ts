@@ -37,6 +37,7 @@ type Feed = { url: string; articles: Article[]; hasError?: boolean; isLoading?: 
 export type DownloadAllResult = { added: number; existing: number; missing: number; failed: number; pending?: number };
 export type RssState = {
   available: boolean;
+  canVerifyFiles?: boolean;
   binding: z.infer<typeof bindingSchema> | null;
   episodes?: Array<{
     id: number; episode: number; watched: boolean; queued: boolean; matched: boolean; pending?: boolean; recheckId?: string;
@@ -101,7 +102,7 @@ type Target = { subjectId: number; episodeId: number; rootId?: string };
 type QbApi = {
   readonly mediaRoot?: string;
   managed?: boolean;
-  occupiedEpisodes?(subjectId: number): Promise<Set<number>>;
+  occupiedEpisodes?(subjectId: number, jobs?: Job[]): Promise<Set<number>>;
   items(): Promise<Feed[]>;
   assertReady(url: string): Promise<void>;
   addFeed(url: string, subjectId: number): Promise<void>;
@@ -115,6 +116,12 @@ export type QbTask = {
 };
 const plannerTag = 'BangumiWatchPlanner';
 const hashPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+
+function torrentHash(url: string) {
+  const hash = torrentUrl(url)?.split('/').pop()?.split('.')[0];
+  return hash && hashPattern.test(hash) ? hash.toLowerCase() : undefined;
+}
+
 const taskSchema = z.object({
   hash: z.string().regex(hashPattern), save_path: z.string(), content_path: z.string(),
   tags: z.string().default(''), name: z.string(), progress: z.number().min(0).max(1),
@@ -219,12 +226,25 @@ export function createQbRssClient(config: QbConfig, send: typeof fetch = fetch):
       return parsed.success ? [parsed.data] : [];
     });
   }
+
+  // Without a managed folder only an exact hash proves a submission succeeded.
+  // An absent task cannot establish that files are absent.
+  async function confirmedEpisodes(jobs: Job[] = []) {
+    const receipts = jobs.flatMap(job => {
+      const hash = job.sent && job.pendingSince != null && torrentHash(job.url);
+      return hash && job.episodeId ? [{ hash, id: job.episodeId }] : [];
+    });
+    if (!receipts.length) return new Set<number>();
+    const hashes = new Set((await taskRows()).map(row => row.hash.toLowerCase()));
+    return new Set(receipts.filter(receipt => hashes.has(receipt.hash)).map(receipt => receipt.id));
+  }
+
   async function checkTasks(destination: string, url: string) {
-    const hash = new URL(url).pathname.split('/').pop()!.split('.')[0];
-    if (!hashPattern.test(hash)) throw failure('缺少可验证的种子编号。', 400);
+    const hash = torrentHash(url);
+    if (!hash) throw failure('缺少可验证的种子编号。', 400);
     for (const row of await taskRows(true)) {
       const here = resolve(row.save_path) === destination;
-      if (row.hash.toLowerCase() === hash.toLowerCase()) {
+      if (row.hash.toLowerCase() === hash) {
         if (here && owned(row)) return true;
         throw failure('该资源已在其他位置下载，未更改现有任务。', 409);
       }
@@ -265,7 +285,7 @@ export function createQbRssClient(config: QbConfig, send: typeof fetch = fetch):
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
       return occupied;
-    } : undefined,
+    } : (_subjectId, jobs) => confirmedEpisodes(jobs),
     hasMkv: root ? async (url) => {
       const source = torrentUrl(url);
       if (!source || !/\/[a-f0-9]{40}\.torrent$/i.test(source)) return false;
@@ -413,8 +433,8 @@ export function createRssDownloads(
     return job.pendingSince !== undefined || (occupied === false && !!qb.verifyEmpty);
   }
 
-  function canRecheck(job: Job) {
-    return !!qb.verifyEmpty && !!job.episodeId && job.sent && job.pendingSince !== null &&
+  function canRecheck(job: Job, row: EpisodeRow) {
+    return !!qb.verifyEmpty && job.episodeId === row.id && job.episode === row.sort && job.sent && job.pendingSince !== null &&
       (job.pendingSince === undefined || clock() - job.pendingSince >= confirmationDelay);
   }
 
@@ -423,7 +443,7 @@ export function createRssDownloads(
     // The task list is advisory while displaying the picker. Recheck it before
     // submitting so a stale view or failed inventory cannot cause a duplicate.
     const occupied = rows.some(({ job }) => !job?.sent || job.pendingSince !== null)
-      ? await qb.occupiedEpisodes?.(subjectId).catch(() => undefined) : undefined;
+      ? await qb.occupiedEpisodes?.(subjectId, value.jobs).catch(() => undefined) : undefined;
     const episodes = rows.flatMap(({ row, job, options, aired }) => {
       const present = occupied?.has(row.id);
       if (!aired && !job?.sent && !present) return [];
@@ -431,11 +451,12 @@ export function createRssDownloads(
       return [{
         id: row.id, episode: episodeProgress(row), watched: row.collectionType === 2,
         queued: !pending && (!!job?.sent || !!present), matched: options.length > 0,
-        ...(pending && { pending: true, recheckId: job && occupied && canRecheck(job) ? job.id : undefined })
+        ...(pending && { pending: true, recheckId: job && occupied && canRecheck(job, row) ? job.id : undefined })
       }];
     }).sort((a, b) => a.episode - b.episode);
     return {
       available: true,
+      canVerifyFiles: !!qb.verifyEmpty,
       binding: bindingSchema.parse(value),
       episodes,
       items: articles.slice(0, 100).map(({ id, title, date, publishedAt, torrentURL }) => {
@@ -507,7 +528,7 @@ export function createRssDownloads(
       if (feed?.hasError) throw failure('qBittorrent 暂时无法刷新这条蜜柑 RSS。', 502);
       if (!feed || feed.isLoading) throw failure('RSS 尚未就绪，请稍后重试。', 409);
       const known = await knownEpisodes(subjectId);
-      const occupied = await qb.occupiedEpisodes?.(subjectId);
+      const occupied = await qb.occupiedEpisodes?.(subjectId, binding.jobs);
       const articles = qb.metadata && binding.group && feed.articles.length
         ? await qb.metadata(binding.url, feed.articles).catch(() => feed.articles) : feed.articles;
       const now = clock();
@@ -639,12 +660,14 @@ export function createRssDownloads(
         const bindings = await read();
         const binding = bindings[subjectId];
         const job = binding?.jobs.find(item => item.episodeId === episodeId && item.id === articleId);
-        if (!job?.episodeId || binding.url !== expectedUrl || !qb.verifyEmpty || !canRecheck(job)) {
+        const rows = await knownEpisodes(subjectId);
+        const current = [...rows.values()].find(row => row?.id === episodeId);
+        if (!job || !current || binding.url !== expectedUrl || !qb.verifyEmpty || !canRecheck(job, current)) {
           throw failure('待确认记录已变化或仍在等待，请稍后刷新条目。', 409);
         }
         // This action never adds a torrent. Like a deliberate removal, it also blocks automatic backfill.
-        await qb.verifyEmpty(job.url, await destination(bindings, subjectId, job.episodeId, job));
-        releaseEpisode(binding, job.episodeId, job.episode);
+        await qb.verifyEmpty(job.url, await destination(bindings, subjectId, current.id, job));
+        releaseEpisode(binding, current.id, current.sort);
         await write(bindings);
       });
     },

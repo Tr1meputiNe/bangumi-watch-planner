@@ -114,6 +114,14 @@ describe('SubjectRssPanel', () => {
     expect(screen.getByRole('checkbox', { name: '自动下载新单集' })).not.toBeChecked();
   });
 
+  it('explains why an unmanaged pending task cannot be checked against files', async () => {
+    const ep = { id: 921, episode: 1, queued: false, watched: false, matched: true, pending: true };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ...rss, canVerifyFiles: false, episodes: [ep] })));
+    render(<SubjectRssPanel subjectId={42} disabled={false} />);
+    expect(await screen.findByText(/未配置受管目录/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /重新核对/ })).not.toBeInTheDocument();
+  });
+
   it('shows a pending receipt and only lets the user recheck it after the grace period', async () => {
     const ep = { id: 921, episode: 1, queued: false, watched: false, matched: true };
     const waiting = { ...rss, episodes: [{ ...ep, pending: true }], items: [{ ...item, pending: true }] };

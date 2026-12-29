@@ -18,8 +18,40 @@ const emptyRssBinding: RssBinding = {
   url: '', include: '', exclude: '', enabled: true,
   resolution: 'best', language: 'chs', group: '', waitMinutes: 60, backfill: true, preferMkv: true
 };
+type Item = SubjectRss['items'][number];
 type Episode = NonNullable<SubjectRss['episodes']>[number];
 type Props = { subjectId: number; disabled: boolean; id?: string };
+
+function canSelectItem(item: Item) {
+  return item.downloadable && !item.pending && !item.queued && !item.episodeQueued;
+}
+
+function itemLabel(item: Item) {
+  if (item.pending) return '待确认 · ';
+  if (item.queued) return '已入队 · ';
+  if (item.episodeQueued) return '同集已有任务 · ';
+  if (item.subtitleEligible === false) return '未确认中文字幕 · ';
+  if (item.matches) return '符合规则 · ';
+  return item.downloadable ? '' : '不可下载 · ';
+}
+
+function canSelectEpisode(ep: Episode) {
+  return ep.matched && !ep.queued && !ep.pending;
+}
+
+function episodeLabel(ep: Episode) {
+  const title = `第 ${ep.episode} 集`;
+  if (ep.pending) return title + ' · 待确认';
+  if (ep.queued) return title + ' · 已有文件或任务';
+  if (!ep.matched) return title + ' · 暂无匹配版本';
+  return ep.watched ? title + ' · 已看' : title;
+}
+
+function confirmationHint(episodes: Episode[], canVerifyFiles: boolean) {
+  if (!canVerifyFiles) return '未配置受管目录，请到 qBittorrent 查看任务后刷新条目。';
+  if (episodes.some(ep => ep.recheckId)) return '核对只检查任务和文件，不会发起下载。';
+  return '请到 qBittorrent 查看。提交 5 分钟后可刷新条目核对。';
+}
 
 export default function SubjectRssPanel(props: Props) {
   return <RssEditor key={props.subjectId} {...props} />;
@@ -49,9 +81,9 @@ function RssEditor({ subjectId, disabled, id }: Props) {
   const sameFeed = status?.binding && status.binding.url === draft.url.trim();
   const episodes = sameFeed ? status.episodes ?? [] : [];
   const awaiting = episodes.filter(item => item.pending);
-  const episode = episodes.find(item => item.id === episodeId && !item.queued && !item.pending);
+  const episode = episodes.find(item => item.id === episodeId && canSelectEpisode(item));
   const items = sameFeed ? status.items.filter(item => !single || item.episode === episode?.episode) : [];
-  const selected = items.find((item) => item.id === articleId && item.downloadable && !item.queued && !item.episodeQueued && !item.pending);
+  const selected = items.find(item => item.id === articleId && canSelectItem(item));
   const candidate = candidates.find((item) => item.id === selectedId);
   const approved = candidate && (candidate.verified || candidate.id === confirmedId);
   const useCandidate = !status?.binding && !manual && candidates.length > 0;
@@ -185,7 +217,7 @@ function RssEditor({ subjectId, disabled, id }: Props) {
 
   async function downloadByRule(target: 'all' | Episode) {
     if (busy || !status?.binding || unsaved) return;
-    if (target !== 'all' && (target.queued || target.pending || !target.matched)) return;
+    if (target !== 'all' && !canSelectEpisode(target)) return;
     setPending(target === 'all' ? 'all' : 'episode');
     setError('');
     setMessage('');
@@ -280,9 +312,7 @@ function RssEditor({ subjectId, disabled, id }: Props) {
                 {awaiting.length > 0 && <div className="subject-rss-actions">
                   <p className="subject-rss-help">
                     第 {awaiting.map(ep => ep.episode).join('、')} 集待确认。
-                    {awaiting.some(ep => ep.recheckId)
-                      ? '核对只检查任务和文件，不会发起下载。'
-                      : '请到 qBittorrent 查看。使用受管目录时，5 分钟后可刷新条目核对。'}
+                    {confirmationHint(awaiting, status.canVerifyFiles !== false)}
                   </p>
                   {awaiting.map(ep => ep.recheckId && <button type="button" key={ep.id} className="secondary"
                     disabled={busy || unsaved} onClick={() => void recheck(ep)}>重新核对第 {ep.episode} 集</button>)}
@@ -292,10 +322,9 @@ function RssEditor({ subjectId, disabled, id }: Props) {
                   : episodes.length ? <>
                   <div className="rss-episodes" role="group" aria-label="选择下载集数">
                     {episodes.map(ep => {
-                      const label = '第 ' + ep.episode + ' 集' + (ep.pending ? ' · 待确认' : ep.queued ? ' · 已有文件或任务'
-                        : !ep.matched ? ' · 暂无匹配版本' : ep.watched ? ' · 已看' : '');
+                      const label = episodeLabel(ep);
                       return <button key={ep.id} type="button" className="ghost" aria-label={label} title={label}
-                        aria-pressed={episode?.id === ep.id} disabled={busy || ep.queued || ep.pending || !ep.matched}
+                        aria-pressed={episode?.id === ep.id} disabled={busy || !canSelectEpisode(ep)}
                         onClick={() => chooseEpisode(ep.id)}>{ep.episode}</button>;
                     })}
                   </div>
@@ -308,9 +337,8 @@ function RssEditor({ subjectId, disabled, id }: Props) {
                     <select value={articleId} disabled={busy} onChange={(event) => setArticleId(event.target.value)}>
                       <option value="">{episode ? '按订阅规则选择' : '选择 RSS 条目'}</option>
                       {items.map((item) => (
-                        <option key={item.id} value={item.id} disabled={!item.downloadable || item.queued || item.episodeQueued || item.pending}>
-                          {item.pending ? '待确认 · ' : item.queued ? '已入队 · ' : item.episodeQueued ? '同集已有任务 · ' : item.subtitleEligible === false ? '未确认中文字幕 · ' : item.matches ? '符合规则 · ' : !item.downloadable ? '不可下载 · ' : ''}
-                          {item.title}
+                        <option key={item.id} value={item.id} disabled={!canSelectItem(item)}>
+                          {itemLabel(item)}{item.title}
                         </option>
                       ))}
                     </select>

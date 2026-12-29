@@ -58,6 +58,40 @@ describe('asynchronous download confirmation', () => {
     return { ...context, occupied, verifyEmpty, result };
   }
 
+  it.each([{ id: 922 }, { sort: 109 }])('keeps a receipt when the episode mapping changes to %o', async change => {
+    const { rss, advance, rows, verifyEmpty } = await submitted();
+    advance(10);
+    Object.assign(rows[0], change);
+    const episode = (await rss.get(40)).episodes![0];
+    expect(episode.pending).toBe(true);
+    expect(episode.recheckId).toBeUndefined();
+    await expect(rss.recheck(40, feed, 911, hash)).rejects.toMatchObject({ statusCode: 409 });
+    expect(verifyEmpty).not.toHaveBeenCalled();
+    expect((await rss.get(40)).episodes![0].pending).toBe(true);
+  });
+
+  it('recognizes a confirmed task by hash without a managed directory but never infers removal', async () => {
+    const { repository, qb } = await submitted();
+    const info = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 204, headers: { 'set-cookie': 'SID=demo' } }))
+      .mockResolvedValueOnce(Response.json([]))
+      .mockResolvedValueOnce(Response.json([{
+        hash: hash.toUpperCase(), save_path: 'other', content_path: 'other/1.mp4', tags: '',
+        name: '1.mp4', size: 45, state: 'pausedDL', progress: 0.4
+      }]));
+    const client = createQbRssClient({ url: 'http://127.0.0.1:9183', username: '', password: '' }, info);
+    const rss = createRssDownloads(repository, { ...client, items: qb.items }, () => start + 600_000);
+    const before = await rss.get(40);
+    expect(before).toMatchObject({ canVerifyFiles: false });
+    expect(before.episodes![0]).toMatchObject({ pending: true, queued: false });
+    expect(before.episodes![0].recheckId).toBeUndefined();
+    const after = await rss.get(40);
+    expect(after.episodes![0]).toMatchObject({ queued: true });
+    expect(after.items[0]).toMatchObject({ queued: true });
+    expect(info).toHaveBeenCalledTimes(3);
+    expect(JSON.parse((await repository.getSetting())!)[40].jobs).toHaveLength(1);
+  });
+
   it('requires a separate recheck and deliberate manual submission after a pending acknowledgement', async () => {
     const { rss, qb, advance, restart, result, verifyEmpty } = await submitted();
     expect(result).toMatchObject({ added: 0, existing: 0, pending: 1 });
