@@ -128,6 +128,30 @@ describe('collection sync integration', () => {
     expect(await repository.listEpisodes(101)).toEqual(saved);
   });
 
+  it.each([
+    { previousTotal: 4, received: [1, 2] },
+    { previousTotal: 3, received: [1, 2] },
+    { previousTotal: 4, received: [1, 2, 4] }
+  ])('keeps reminders when $previousTotal changes to three episodes but only $received arrive', async ({ previousTotal, received }) => {
+    const today = '2026-07-19';
+    const summary = collection(101, 3, previousTotal);
+    const full = mainEpisodes(101, 4);
+    let data = full;
+    const client = clientFor({ 1: [], 3: [summary], 4: [] }, catalogFor(today), {
+      getSubjectEpisodes: async () => ({ total: data.length, data })
+    });
+    const deps = { username: 'sai', client, repository, today };
+    await syncAnimeCollections(deps);
+    const reminder = full[2].episode.id;
+    await repository.snoozeEpisodeUntil(reminder, '2026-07-20');
+    summary.subject.eps = 3;
+    data = received.map(number => full[number - 1]);
+    await expect(syncAnimeCollections(deps)).rejects.toMatchObject({ kind: 'invalid-response' });
+    data = full.slice(0, 3);
+    expect((await syncAnimeCollections({ ...deps, mode: 'incremental' })).changedSubjectIds).toEqual([101]);
+    expect((await repository.listEpisodes(101))[2]).toMatchObject({ id: reminder, snoozedUntil: '2026-07-20' });
+  });
+
   it('accepts a corrected shorter season when the declared total also shrinks', async () => {
     const today = '2026-07-19';
     const summary = collection(101, 3, 3);

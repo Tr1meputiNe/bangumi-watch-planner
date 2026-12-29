@@ -19,6 +19,7 @@ import { getSafeSyncErrorMessage } from './sync-errors.js';
 import { isTemporaryOutage } from './operation-queue.js';
 import { progressEpisodesFor, RESET_BROADCAST_FINGERPRINT, watchedEpisodeCount } from './db.js';
 import { isValidDateString } from './reminders.js';
+import { episodeProgress } from '../shared/format.js';
 import { nearestWeekdayShift, shiftAirDate, todayInShanghai, weekdayFromDate } from '../shared/date.js';
 import { earliestPremiereDate, firstDateOfSeason, nextSeasonKey, previousSeasonKey, seasonKeyForDate } from './season-window.js';
 import { BROADCAST_CATALOG_SETTING, readBroadcastCatalogSnapshot, serializeBroadcastCatalog } from './broadcast-catalog-cache.js';
@@ -693,8 +694,8 @@ function validatedEpisodeTotal(subject: SyncedSubject, episodes: EpisodeRow[], p
   if (progress.length >= previous.length) return eps;
   if (progress.length < subject.epStatus) throw invalidPage();
 
-  // Accept a corrected season length. Otherwise a short page must not erase local reminders.
-  if (subject.eps > 0 && subject.eps < previous.length) return eps;
+  // A shorter declared season is only complete if every slot from 1 to its new end is present.
+  if (progress.length === subject.eps && progress.every((ep, index) => episodeProgress(ep) === index + 1)) return eps;
   const ids = new Set(progress.map(ep => ep.id));
   if (previous.some(ep => (ep.snoozedUntil || ep.dismissedAt) && !ids.has(ep.id))) throw invalidPage();
   return eps;
