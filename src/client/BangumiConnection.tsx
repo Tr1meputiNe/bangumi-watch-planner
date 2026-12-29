@@ -3,16 +3,24 @@ import type { AuthStatus } from '../server/types.js';
 
 export type PendingAuthAction = 'oauth' | 'token';
 
-export function BangumiLoading({ error, onRetry }: { error: string | null; onRetry(): Promise<void> }) {
+export function ConnectionStatus({ error, waitingForManager, onRetry }: {
+  error: string | null;
+  waitingForManager?: boolean;
+  onRetry(): Promise<void>;
+}) {
+  const title = error ? '无法连接' : waitingForManager ? '等待连接 Bangumi' : '正在连接';
+  const message = waitingForManager ? '请在管理设备上连接 Bangumi，再刷新此页。' : '正在检查 Bangumi 登录状态。';
   return (
     <main className="bangumi-login-shell">
-      <section className="panel bangumi-login-card" aria-label="正在连接">
+      <section className="panel bangumi-login-card" aria-label={title}>
         <img className="bangumi-login-mark" src="/planner.svg" alt="" width="48" height="48" />
         <div>
-          <h1>{error ? '无法连接' : '正在连接'}</h1>
-          <p>{error || '正在检查 Bangumi 登录状态。'}</p>
+          <h1>{title}</h1>
+          <p>{error || message}</p>
         </div>
-        {error ? <button type="button" onClick={() => void onRetry()}>重试</button> : null}
+        {(error || waitingForManager) && <button type="button" onClick={() => void onRetry()}>
+          {waitingForManager ? '刷新连接状态' : '重试'}
+        </button>}
       </section>
     </main>
   );

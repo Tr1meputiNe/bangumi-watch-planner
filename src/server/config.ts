@@ -3,7 +3,10 @@ import { resolve } from 'node:path';
 import { parseEnv } from 'node:util';
 import type { MediaLibrary } from '../shared/media.js';
 
+export const DEFAULT_MANAGEMENT_CLIENTS = ['127.0.0.1', '::1'];
+
 export type AppConfig = {
+  managementClients: string[];
   clientId: string;
   clientSecret: string;
   baseUrl: string;
@@ -13,7 +16,7 @@ export type AppConfig = {
   notificationsEnabled: boolean;
   reminderCron: string;
   userAgent: string;
-  rss: { url: string; username: string; password: string; mediaRoot?: string; vlcRoot?: string; webdav?: MediaLibrary['webdav']; allowedClients: string[] } | null;
+  rss: { url: string; username: string; password: string; mediaRoot?: string; vlcRoot?: string; webdav?: MediaLibrary['webdav'] } | null;
 };
 
 export function loadConfig(cwd = process.cwd()): AppConfig {
@@ -22,10 +25,13 @@ export function loadConfig(cwd = process.cwd()): AppConfig {
 
   const baseUrl = process.env.APP_BASE_URL || 'http://127.0.0.1:3777';
   const { BWP_QB_RSS_URL: url, BWP_QB_RSS_USER: username, BWP_QB_RSS_PASSWORD: password } = process.env;
-  const allowedClients = (process.env.BWP_QB_RSS_CLIENTS || '127.0.0.1,::1').split(',').map((ip) => ip.trim()).filter(Boolean);
+  const managementClients = process.env.BWP_QB_RSS_CLIENTS
+    ? process.env.BWP_QB_RSS_CLIENTS.split(',').map(ip => ip.trim()).filter(Boolean)
+    : DEFAULT_MANAGEMENT_CLIENTS;
   const webdav = getWebDavInfo(process.env.BWP_WEBDAV_URL, process.env.BWP_WEBDAV_USER);
   return {
-    rss: url && username && password ? { url, username, password, allowedClients, mediaRoot: process.env.BWP_MEDIA_ROOT || undefined,
+    managementClients,
+    rss: url && username && password ? { url, username, password, mediaRoot: process.env.BWP_MEDIA_ROOT || undefined,
       vlcRoot: process.env.BWP_VLC_ROOT || undefined, webdav } : null,
     clientId: process.env.BANGUMI_CLIENT_ID || '',
     clientSecret: process.env.BANGUMI_CLIENT_SECRET || '',

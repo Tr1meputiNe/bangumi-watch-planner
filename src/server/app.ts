@@ -1,4 +1,9 @@
-import fastify from 'fastify';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
+import { DEFAULT_MANAGEMENT_CLIENTS } from './config.js';
 import { z } from 'zod';
 import { isValidAirTime, isValidDate } from '../shared/date.js';
 import type { MediaService } from './media.js';
@@ -18,10 +23,10 @@ type AppDeps = {
   afterOAuthUserLoaded?: () => Promise<void>;
   logger?: boolean;
   apiToken?: string | null;
+  managementClients?: string[];
   coverImages?: CoverImageLoader;
   rss?: {
     downloads: RssDownloads;
-    allowedClients: string[];
     media?: MediaService;
     lookup?: (subjectId: number) => Promise<MikanResult>;
     authority?: string;
@@ -35,7 +40,18 @@ const broadcastOverride = z.union([
   z.strictObject({ airDate: z.string().trim().refine(isValidDate), airTime, dateShiftDays: z.number().int().min(-366).max(366) })
 ]);
 
-export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUserLoaded, logger = false, apiToken = null, coverImages = createCoverImageLoader(), rss }: AppDeps) {
+export function buildApp({
+  auth, dashboard, settings, staticRoot, afterOAuthUserLoaded, logger = false, apiToken = null,
+  coverImages = createCoverImageLoader(), rss, managementClients = DEFAULT_MANAGEMENT_CLIENTS
+}: AppDeps) {
+  const page = staticRoot ? loadClientPage(staticRoot) : null;
+  const canManage = (ip: string) => managementClients.includes(ip.replace(/^::ffff:/, ''));
+  async function requireManager(request: FastifyRequest, reply: FastifyReply) {
+    if (!canManage(request.ip)) {
+      return reply.code(403).send({ error: '请在管理设备上修改 Bangumi 连接。' });
+    }
+  }
+
   const app = fastify({ logger: logger ? {
     serializers: { req: (req: { method: string; url: string }) => ({ method: req.method, url: req.url.split('?', 1)[0] }) }
   } : false });
@@ -73,21 +89,26 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
     }
   });
 
-  app.get('/api/auth/status', async (_request, reply) => {
-    reply.header('x-bwp-app', 'bangumi-watch-planner');
+  app.get('/api/auth/status', async (request, reply) => {
+    reply.header('x-bwp-app', 'bangumi-watch-planner').header('cache-control', 'private, no-store');
+    if (page) reply.header('x-bwp-client', page.digest);
     const status = await auth.getAuthStatus();
+    const canManageAccount = canManage(request.ip);
     if (apiToken) {
       reply.header('set-cookie', serializeLocalApiTokenCookie(apiToken));
     }
-    return status;
+    return {
+      ...status, canManageAccount, buildId: page?.buildId,
+      ...(!canManageAccount && { oauthClientId: undefined, callbackUrl: undefined })
+    };
   });
 
-  app.get('/auth/login', async (_request, reply) => {
+  app.get('/auth/login', { onRequest: requireManager }, async (_request, reply) => {
     const url = await auth.createAuthorizationUrl();
     return reply.redirect(url.toString());
   });
 
-  app.get<{ Querystring: { code?: string; state?: string; error?: string } }>('/auth/callback', async (request, reply) => {
+  app.get<{ Querystring: { code?: string; state?: string; error?: string } }>('/auth/callback', { onRequest: requireManager }, async (request, reply) => {
     const { code, state, error } = request.query;
     if (error) {
       const message = error === 'invalid_scope'
@@ -147,22 +168,21 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
   app.get<{ Params: { subjectId: string } }>('/api/subjects/:subjectId/episodes', async (request) => ({
     episodes: await dashboard.getSubjectEpisodes(parsePositiveInteger(request.params.subjectId))
   }));
-  const canUseRss = (ip: string) => rss?.allowedClients.includes(ip.replace(/^::ffff:/, '')) ?? false;
   registerMedia(app, {
-    media: rss?.media, canManage: canUseRss,
+    media: rss?.media, canManage,
     authenticated: request => !apiToken || parseCookieValue(request.headers.cookie, API_TOKEN_COOKIE) === apiToken
       || request.headers['x-bwp-token'] === apiToken
   });
   app.get<{ Params: { subjectId: string } }>('/api/subjects/:subjectId/mikan', async (request, reply) => {
-    if (!rss?.lookup || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用蜜柑匹配。' });
+    if (!rss?.lookup || !canManage(request.ip)) return reply.code(403).send({ error: '此连接未启用蜜柑匹配。' });
     return rss.lookup(parsePositiveInteger(request.params.subjectId));
   });
   app.get<{ Params: { subjectId: string } }>('/api/subjects/:subjectId/rss', async (request) => {
-    if (!rss || !canUseRss(request.ip)) return unavailableRss;
+    if (!rss || !canManage(request.ip)) return unavailableRss;
     return rss.downloads.get(parsePositiveInteger(request.params.subjectId));
   });
   app.put<{ Params: { subjectId: string } }>('/api/subjects/:subjectId/rss', async (request, reply) => {
-    if (!rss || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
+    if (!rss || !canManage(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
     const subjectId = parsePositiveInteger(request.params.subjectId);
     const result = await rss.downloads.save(subjectId, request.body);
     if (result.binding?.enabled && result.binding.backfill) {
@@ -175,21 +195,21 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
   });
   app.post<{ Params: { subjectId: string }; Body: { articleId?: unknown } }>(
     '/api/subjects/:subjectId/rss/download', async (request, reply) => {
-      if (!rss || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
+      if (!rss || !canManage(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
       await rss.downloads.download(parsePositiveInteger(request.params.subjectId), request.body?.articleId);
       return reply.code(204).send();
     }
   );
   app.post<{ Params: { subjectId: string }; Body: { url?: unknown; episodeId?: unknown } }>(
     '/api/subjects/:subjectId/rss/download-episode', async (request, reply) => {
-      if (!rss || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
+      if (!rss || !canManage(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
       return rss.downloads.downloadEpisode(parsePositiveInteger(request.params.subjectId),
         parseFeedUrl(request.body?.url), request.body?.episodeId);
     }
   );
   app.post<{ Params: { subjectId: string }; Body: { url?: unknown } }>(
     '/api/subjects/:subjectId/rss/download-all', async (request, reply) => {
-      if (!rss || !canUseRss(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
+      if (!rss || !canManage(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
       return rss.downloads.downloadAll(parsePositiveInteger(request.params.subjectId), parseFeedUrl(request.body?.url));
     }
   );
@@ -234,7 +254,7 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
     results: await dashboard.searchAnimeSubjects(request.query.q ?? '')
   }));
 
-  app.post<{ Body: OAuthConfigInput }>('/api/settings/oauth', async (request, reply) => {
+  app.post<{ Body: OAuthConfigInput }>('/api/settings/oauth', { onRequest: requireManager }, async (request, reply) => {
     if (!request.body?.clientId?.trim() || !request.body?.clientSecret?.trim()) {
       return reply.code(400).send({ error: 'Bangumi App ID and App Secret are required' });
     }
@@ -249,6 +269,7 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
   });
 
   app.post<{ Body: { accessToken: string } }>('/api/settings/token', {
+    onRequest: requireManager,
     bodyLimit: 4096,
     schema: { body: { type: 'object', required: ['accessToken'], additionalProperties: false,
       properties: { accessToken: { type: 'string', minLength: 8, maxLength: 2048 } } } }
@@ -366,7 +387,9 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
     return reply.code(statusCode).send({ error: message });
   });
 
-  if (staticRoot) {
+  if (staticRoot && page) {
+    app.get('/', page.serve);
+    app.get('/index.html', page.serve);
     void app.register(fastifyStatic, {
       root: staticRoot,
       prefix: '/'
@@ -375,11 +398,29 @@ export function buildApp({ auth, dashboard, settings, staticRoot, afterOAuthUser
       if (request.url.startsWith('/api/')) {
         return reply.code(404).send({ error: 'Not found' });
       }
-      return reply.sendFile('index.html');
+      return page.serve(request, reply);
     });
   }
 
   return app;
+}
+
+// Keep the executable and the client it started with paired across in-place upgrades.
+function loadClientPage(root: string) {
+  const file = join(root, 'index.html');
+  const html = readFileSync(file);
+  return {
+    digest: createHash('sha256').update(html).digest('hex'),
+    buildId: html.toString().match(/<meta name="bwp-build" content="([0-9a-f]{64})"/)?.[1],
+    async serve(_request: FastifyRequest, reply: FastifyReply) {
+      reply.header('cache-control', 'no-store');
+      const current = await readFile(file).catch(() => null);
+      if (!current?.equals(html)) {
+        return reply.code(503).type('text/plain; charset=utf-8').send('应用文件已变更，请先退出后台服务，重新启动 Bangumi Watch Planner。');
+      }
+      return reply.type('text/html; charset=utf-8').send(html);
+    }
+  };
 }
 
 function parseFeedUrl(value: unknown): string {

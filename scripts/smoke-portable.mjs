@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -25,18 +26,26 @@ child.stdout.on('data', (chunk) => { output += chunk; });
 child.stderr.on('data', (chunk) => { output += chunk; });
 child.on('error', (error) => { spawnError = error; });
 try {
-  let status;
+  let status, clientDigest;
   for (let attempt = 0; attempt < 150; attempt += 1) {
     if (spawnError) throw spawnError;
     if (child.exitCode !== null || child.signalCode) throw new Error(`Packaged server exited before readiness: ${output}`);
     try {
       const response = await fetch(`${base}/api/auth/status`, { signal: AbortSignal.timeout(500) });
-      if (response.ok && response.headers.get('x-bwp-app') === 'bangumi-watch-planner') { status = await response.json(); break; }
+      if (response.ok && response.headers.get('x-bwp-app') === 'bangumi-watch-planner') {
+        clientDigest = response.headers.get('x-bwp-client');
+        status = await response.json();
+        break;
+      }
     } catch { /* Wait for the packaged process to bind its private test port. */ }
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
   }
-  if (!status || status.authenticated !== false) throw new Error(`Clean first launch failed: ${output}`);
+  if (!status || status.authenticated !== false || !status.canManageAccount) throw new Error(`Clean first launch failed: ${output}`);
   const html = await (await fetch(base, { signal: AbortSignal.timeout(2000) })).text();
+  if (clientDigest !== createHash('sha256').update(html).digest('hex') || !status.buildId ||
+      !html.includes(`<meta name="bwp-build" content="${status.buildId}"`)) {
+    throw new Error('Packaged service and client identities differ');
+  }
   if (!html.includes('<title>Bangumi</title>') || !html.includes('href="/planner.svg"')) {
     throw new Error('Packaged page title or icon link is missing');
   }

@@ -1915,6 +1915,34 @@ describe('App', () => {
     expect(screen.getAllByRole('button', { name: '已在看' }).every((button) => button.hasAttribute('disabled'))).toBe(true);
   });
 
+  it('blocks a built page connected to an older backend until the service is restarted', async () => {
+    const meta = document.createElement('meta');
+    meta.name = 'bwp-build';
+    meta.content = 'a'.repeat(64);
+    document.head.append(meta);
+    const fetchMock = vi.fn(async () => Response.json({ authenticated: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      render(<App />);
+      expect(await screen.findByText(/后台.*重新启动/)).toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('tab', { name: '今日' })).not.toBeInTheDocument();
+    } finally {
+      meta.remove();
+    }
+  });
+
+  it('lets an ordinary device recheck the connection without presenting credential controls', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ authenticated: false, canManageAccount: false }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+    expect(await screen.findByText(/请在管理设备上连接/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('个人令牌')).not.toBeInTheDocument();
+    expect(screen.queryByText('使用 OAuth 登录')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '刷新连接状态' }));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('shows Bangumi OAuth login without a local password gate', async () => {
     let dashboardRequests = 0;
     vi.stubGlobal(
@@ -1926,7 +1954,7 @@ describe('App', () => {
             username: null,
             nickname: null,
             lastSyncAt: null,
-            configured: true
+            configured: true, canManageAccount: true
           });
         }
         if (input.toString() === '/api/dashboard') {
@@ -1953,7 +1981,7 @@ describe('App', () => {
     let finish!: () => void;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
-      if (url === '/api/auth/status') return Response.json({ authenticated: connected, username: connected ? 'token-user' : null, nickname: null, lastSyncAt: null, configured: false });
+      if (url === '/api/auth/status') return Response.json({ authenticated: connected, canManageAccount: true, username: connected ? 'token-user' : null, nickname: null, lastSyncAt: null, configured: false });
       if (url === '/api/settings/token' && init?.method === 'POST') {
         await new Promise<void>((resolve) => { finish = resolve; });
         connected = true;
@@ -1989,7 +2017,7 @@ describe('App', () => {
           username: null,
           nickname: null,
           lastSyncAt: null,
-          configured: oauthConfigured,
+          configured: oauthConfigured, canManageAccount: true,
           callbackUrl: 'http://127.0.0.1:3777/auth/callback',
           oauthClientId: oauthConfigured ? 'client-id' : null
         });
@@ -2033,7 +2061,7 @@ describe('App', () => {
 });
 
 describe('remote connection recovery', () => {
-  function server(reconnect = false) {
+  function server(reconnect = false, canManageAccount = true) {
     let required = reconnect;
     let unavailable = false;
     class SyncEvents {
@@ -2047,7 +2075,7 @@ describe('remote connection recovery', () => {
       const path = input.toString();
       if (path === '/api/auth/status') {
         if (unavailable) throw new TypeError('network unavailable');
-        return Response.json({ authenticated: true, username: 'remote-user', nickname: null, lastSyncAt: null, authMode: 'oauth', reauthorizationRequired: required });
+        return Response.json({ authenticated: true, username: 'remote-user', canManageAccount, nickname: null, lastSyncAt: null, authMode: 'oauth', reauthorizationRequired: required });
       }
       if (path === '/api/dashboard') return Response.json(dashboard);
       if (path === '/api/backlog') return Response.json({ today: '2026-11-09', active: [], recent: [], held: [], completed: [], todayTasks: [], futureDays: [], estimatedCompletionDate: null });
@@ -2146,6 +2174,15 @@ describe('remote connection recovery', () => {
     await userEvent.keyboard('{Escape}');
     expect(screen.queryByRole('region', { name: 'Bangumi 连接' })).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
+  });
+
+  it('shows shared connection details without the personal token form even when reauthorization is required', async () => {
+    server(true, false);
+    render(<App />);
+    const panel = await screen.findByRole('region', { name: 'Bangumi 连接' });
+    expect(within(panel).getByText(/管理设备/)).toBeInTheDocument();
+    expect(within(panel).queryByLabelText('个人令牌')).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: '今日' })).toBeInTheDocument();
   });
 
   it('allows updating the credential in the current browser while the old session is still active', async () => {

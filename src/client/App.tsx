@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimeSearchPanel, useAnimeSearch } from './AnimeSearch.js';
-import { BangumiLoading, BangumiLogin, PersonalTokenForm, type PendingAuthAction } from './BangumiConnection.js';
+import { BangumiLogin, ConnectionStatus, PersonalTokenForm, type PendingAuthAction } from './BangumiConnection.js';
 import { MediaLibraryButton, MediaProvider } from './Media.js';
 import { useViewData } from './useViewData.js';
 import {
@@ -486,8 +486,8 @@ export default function App() {
     }
   }
 
-  if (!state.auth) {
-    return <BangumiLoading error={state.error} onRetry={load} />;
+  if (!state.auth || (!state.auth.authenticated && !state.auth.canManageAccount)) {
+    return <ConnectionStatus error={state.error} waitingForManager={Boolean(state.auth)} onRetry={load} />;
   }
 
   if (!state.auth.authenticated) {
@@ -606,8 +606,10 @@ export default function App() {
             {activeView !== 'today' && <span><MotionValue value={pendingEpisodes.length}>{pendingEpisodes.length} 集新番待看</MotionValue></span>}
             <span>上次同步 <time dateTime={state.dashboard?.lastSyncAt ?? state.auth.lastSyncAt ?? undefined}>{syncTime}</time></span>
           </div>
-          <p>{state.auth.reauthorizationRequired ? '授权需要更新。在此重新连接即可，无需远程桌面。' : state.auth.authMode === 'personal' ? '个人令牌到期后，可在此更换。' : 'OAuth 由后台自动续期，也可在此改用个人令牌。'}</p>
-          <PersonalTokenForm disabled={isPending} pending={pendingAction === 'token'} onSave={connectPersonalToken} />
+          {state.auth.canManageAccount ? <>
+            <p>{state.auth.reauthorizationRequired ? '授权需要更新。在此重新连接即可，无需远程桌面。' : state.auth.authMode === 'personal' ? '个人令牌到期后，可在此更换。' : 'OAuth 由后台自动续期，也可在此改用个人令牌。'}</p>
+            <PersonalTokenForm disabled={isPending} pending={pendingAction === 'token'} onSave={connectPersonalToken} />
+          </> : <p>{state.auth.reauthorizationRequired ? '授权需要更新，请在管理设备上重新连接。' : '如需更换账户，请在管理设备上操作。'}</p>}
         </section> : null}
         {!retryingCloud && visibleSyncError && visibleSyncError !== dismissedLastError ? <div className="notice warning notice-dismissible" role="alert">
           <span>同步错误：{visibleSyncError}</span>

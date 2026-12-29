@@ -1,9 +1,88 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createQbRssClient, createRssDownloads } from '../../src/server/rss-downloads.js';
 import { buildApp } from '../../src/server/app.js';
 import type { AnimeSearchResult, DashboardService, OAuthManager, SubjectRow, SyncStatus } from '../../src/server/types.js';
 
 describe('HTTP API', () => {
+  it('keeps the startup build identity even when the installation is replaced in place', async () => {
+    const staticRoot = mkdtempSync(join(tmpdir(), 'planner-client-'));
+    const page = '<meta name="bwp-build" content="' + 'a'.repeat(64) + '">';
+    writeFileSync(join(staticRoot, 'index.html'), page);
+    const app = testApp({}, { staticRoot });
+    try {
+      writeFileSync(join(staticRoot, 'index.html'), 'replacement');
+      const response = await app.inject('/api/auth/status');
+      expect(response.headers['x-bwp-client']).toBe(createHash('sha256').update(page).digest('hex'));
+      expect(response.json().buildId).toBe('a'.repeat(64));
+      for (const url of ['/', '/index.html', '/today']) {
+        const stale = await app.inject(url);
+        expect(stale.statusCode).toBe(503);
+        expect(stale.body).toContain('重新启动');
+        expect(stale.headers['cache-control']).toBe('no-store');
+      }
+      writeFileSync(join(staticRoot, 'index.html'), page);
+      expect((await app.inject('/')).body).toBe(page);
+    } finally {
+      await app.close();
+      rmSync(staticRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('limits all account changes to management devices while sharing viewing progress', async () => {
+    const auth = {
+      createAuthorizationUrl: vi.fn(async () => new URL('https://example.invalid/auth')),
+      handleCallback: vi.fn(), setPersonalAccessToken: vi.fn(),
+      getAuthStatus: vi.fn(async () => ({ authenticated: true, username: 'shared', nickname: null,
+        lastSyncAt: null, callbackUrl: 'https://example.invalid/auth/callback', oauthClientId: 'private' }))
+    };
+    const saveOAuthConfig = vi.fn();
+    const markEpisodeWatched = vi.fn();
+    const markEpisodeUnwatched = vi.fn();
+    const startSync = vi.fn();
+    const app = testApp({ markEpisodeWatched, markEpisodeUnwatched, startSync }, { auth, settings: { saveOAuthConfig } });
+    const guest = { remoteAddress: '100.64.0.2', headers: { 'x-forwarded-for': '127.0.0.1', cookie: 'bwp_token=test-token' } };
+    const response = await app.inject({ ...guest, url: '/api/auth/status' });
+    expect(response.json()).toMatchObject({ authenticated: true, canManageAccount: false, username: 'shared' });
+    expect(response.json()).not.toHaveProperty('oauthClientId');
+    expect(response.json()).not.toHaveProperty('callbackUrl');
+    expect(response.headers['cache-control']).toContain('no-store');
+    for (const url of ['/auth/login', '/auth/callback?code=sample&state=state']) {
+      expect((await app.inject({ ...guest, url })).statusCode).toBe(403);
+    }
+    for (const [url, payload] of [
+      ['/api/settings/token', { accessToken: 'test-only' }],
+      ['/api/settings/oauth', { clientId: 'example', clientSecret: 'fake' }]
+    ] as const) {
+      expect((await app.inject({ ...guest, method: 'POST', url, payload })).statusCode).toBe(403);
+    }
+    for (const change of [auth.createAuthorizationUrl, auth.handleCallback, auth.setPersonalAccessToken, saveOAuthConfig, startSync]) {
+      expect(change).not.toHaveBeenCalled();
+    }
+    for (const action of ['watched', 'unwatched']) {
+      expect((await app.inject({ ...guest, method: 'POST', url: `/api/episodes/7/${action}` })).statusCode).toBe(204);
+    }
+    expect(markEpisodeWatched).toHaveBeenCalledWith(7);
+    expect(markEpisodeUnwatched).toHaveBeenCalledWith(7);
+    await app.close();
+  });
+
+  it('uses the explicit manager list with no downloader configured and still requires a session', async () => {
+    const setPersonalAccessToken = vi.fn();
+    const app = testApp({}, { auth: { setPersonalAccessToken }, managementClients: ['100.64.0.1'] });
+    const change = { method: 'POST' as const, url: '/api/settings/token', payload: { accessToken: 'test-only' } };
+    const headers = { 'x-bwp-token': 'test-token' };
+    expect((await app.inject({ ...change, headers })).statusCode).toBe(403);
+    const remoteAddress = '::ffff:100.64.0.1';
+    expect((await app.inject({ ...change, remoteAddress })).statusCode).toBe(403);
+    expect((await app.inject({ ...change, headers, remoteAddress })).statusCode).toBe(204);
+    expect(setPersonalAccessToken).toHaveBeenCalledExactlyOnceWith('test-only');
+    await app.close();
+  });
+
   it('validates a personal token and starts background sync without returning credentials', async () => {
     const setPersonalAccessToken = vi.fn(async () => undefined);
     const startSync = vi.fn();
@@ -49,6 +128,7 @@ describe('HTTP API', () => {
     const dashboardResponse = await app.inject({ method: 'GET', url: '/api/dashboard' });
 
     expect(authResponse.json()).toEqual({
+      canManageAccount: true,
       authenticated: true,
       username: 'sai',
       nickname: 'Sai',
@@ -812,6 +892,7 @@ function runningSyncStatus(): SyncStatus {
 }
 
 type TestOptions = Omit<Parameters<typeof buildApp>[0], 'dashboard' | 'auth' | 'staticRoot'> & {
+  staticRoot?: string;
   auth?: Partial<OAuthManager>;
 };
 
@@ -952,7 +1033,7 @@ describe('Mikan RSS downloads', () => {
   it('enforces an explicit client allowlist as well as the API write token', async () => {
     const { rss } = setup();
     const path = '/api/subjects/42/rss';
-    const allowed = testApp({}, { apiToken: 'local', rss: { downloads: rss, allowedClients: ['127.0.0.1'] } });
+    const allowed = testApp({}, { apiToken: 'local', rss: { downloads: rss } });
     expect((await allowed.inject({ method: 'PUT', url: path, payload: preference })).statusCode).toBe(403);
     expect((await allowed.inject({ method: 'PUT', url: path, payload: preference, headers: { 'x-bwp-token': 'local' }, remoteAddress: '100.64.0.2' })).statusCode).toBe(403);
     const saved = await allowed.inject({ method: 'PUT', url: path, payload: preference, headers: { 'x-bwp-token': 'local' } });
@@ -966,7 +1047,7 @@ describe('Mikan RSS downloads', () => {
     const { rss, qb, feeds } = setup();
     feeds[0].articles.push(release('two', '[A] 第02话 1080p 简体'));
     await rss.save(42, { ...preference, enabled: false });
-    const app = testApp({}, { apiToken: 'local', rss: { downloads: rss, allowedClients: ['127.0.0.1'] } });
+    const app = testApp({}, { apiToken: 'local', rss: { downloads: rss } });
     const request = { method: 'POST' as const, url: '/api/subjects/42/rss/download-episode', payload: { url: feedUrl, episodeId: 2 } };
     const headers = { 'x-bwp-token': 'local' };
     expect((await app.inject(request)).statusCode).toBe(403);
@@ -988,7 +1069,7 @@ describe('Mikan RSS downloads', () => {
   it('requires an authorized client and a saved feed URL for an explicit series download', async () => {
     const { rss, qb } = setup();
     await rss.save(42, { ...preference, enabled: false });
-    const app = testApp({}, { apiToken: 'local', rss: { downloads: rss, allowedClients: ['127.0.0.1'] } });
+    const app = testApp({}, { apiToken: 'local', rss: { downloads: rss } });
     const request = { method: 'POST' as const, url: '/api/subjects/42/rss/download-all', payload: { url: feedUrl } };
     const headers = { 'x-bwp-token': 'local' };
     expect((await app.inject(request)).statusCode).toBe(403);

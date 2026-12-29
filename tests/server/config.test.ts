@@ -23,6 +23,21 @@ describe('loadConfig', () => {
     }
   });
 
+  it('applies the management allowlist even without a downloader', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bwp-management-'));
+    const keys = ['BWP_QB_RSS_CLIENTS', 'BWP_QB_RSS_URL'];
+    const before = keys.map(key => process.env[key]);
+    try {
+      keys.forEach(key => delete process.env[key]);
+      expect(loadConfig(dir).managementClients).toEqual(['127.0.0.1', '::1']);
+      process.env.BWP_QB_RSS_CLIENTS = '100.64.0.1, 100.64.0.2, ';
+      expect(loadConfig(dir)).toMatchObject({ managementClients: ['100.64.0.1', '100.64.0.2'], rss: null });
+    } finally {
+      keys.forEach((key, i) => restoreEnv(key, before[i]));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('only advertises a WebDAV address without embedded credentials or tokens', () => {
     const dir = mkdtempSync(join(tmpdir(), 'bwp-webdav-'));
     const keys = ['BWP_QB_RSS_URL', 'BWP_QB_RSS_USER', 'BWP_QB_RSS_PASSWORD', 'BWP_WEBDAV_USER', 'BWP_WEBDAV_URL'];

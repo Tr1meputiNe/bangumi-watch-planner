@@ -63,7 +63,7 @@ const rss = (() => {
       forgetEpisode: downloads.forgetEpisode
     }) : undefined;
     return {
-      downloads, media, lookup: createMikanLookup(repository), allowedClients: config.rss.allowedClients,
+      downloads, media, lookup: createMikanLookup(repository),
       authority: config.host.startsWith('100.') ? `${config.host}:${config.port}` : undefined
     };
   } catch {
@@ -72,6 +72,7 @@ const rss = (() => {
   }
 })();
 const app = buildApp({
+  managementClients: config.managementClients,
   rss,
   auth,
   dashboard,

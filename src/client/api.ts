@@ -43,8 +43,13 @@ async function refreshApiToken(): Promise<void> {
   await response.json();
 }
 
-export function getAuthStatus(): Promise<AuthStatus> {
-  return api<AuthStatus>('/api/auth/status');
+export async function getAuthStatus(): Promise<AuthStatus> {
+  const status = await api<AuthStatus>('/api/auth/status');
+  const buildId = document.querySelector<HTMLMetaElement>('meta[name="bwp-build"]')?.content;
+  if (buildId && status.buildId !== buildId) {
+    throw new Error('页面与后台服务版本不一致，请重新启动 Bangumi Watch Planner 并刷新页面。');
+  }
+  return status;
 }
 
 export function getDashboard(): Promise<DashboardData> {

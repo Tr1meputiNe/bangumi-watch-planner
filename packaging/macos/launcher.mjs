@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -7,13 +8,19 @@ import { fileURLToPath } from 'node:url';
 const baseUrl = 'http://127.0.0.1:3777';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function inspectService(url = baseUrl, request = fetch) {
+export async function inspectService(client, request = fetch) {
   try {
-    const response = await request(`${url}/api/auth/status`, { signal: AbortSignal.timeout(1500) });
-    return response.ok && response.headers.get('x-bwp-app') === 'bangumi-watch-planner' ? 'ours' : 'other';
-  } catch {
-    return 'absent';
+    const response = await request(`${baseUrl}/api/auth/status`, { signal: AbortSignal.timeout(1500), redirect: 'error' });
+    if (!response.ok || response.headers.get('x-bwp-app') !== 'bangumi-watch-planner') return 'other';
+    return response.headers.get('x-bwp-client') === client ? 'ours' : 'outdated';
+  } catch (error) {
+    return error.cause?.code === 'ECONNREFUSED' ? 'absent' : 'other';
   }
+}
+
+function checkCompatibility(state) {
+  if (state === 'other') throw new Error('无法确认 3777 端口上的服务，请稍后重试或先关闭占用服务。');
+  if (state === 'outdated') throw new Error('后台服务与当前安装包不匹配，请先退出旧版 Bangumi Watch Planner 服务，再重新打开应用。');
 }
 
 export function matchesTrackedCommand(record, command) {
@@ -29,6 +36,7 @@ export async function launch() {
   const lock = join(userData, 'startup.lock');
   const pidFile = join(userData, 'server.json');
   const version = JSON.parse(readFileSync(join(resources, 'package.json'), 'utf8')).version;
+  const client = createHash('sha256').update(readFileSync(join(resources, 'dist', 'client', 'index.html'))).digest('hex');
   mkdirSync(logs, { recursive: true, mode: 0o700 });
   const node = join(resources, 'runtime', 'node');
   const server = join(resources, 'dist', 'server', 'index.js');
@@ -46,25 +54,26 @@ export async function launch() {
   }
   if (!locked) throw new Error('另一次启动仍在进行，请稍后再打开。');
   try {
-    let state = await inspectService();
-    if (state === 'other') throw new Error('3777 端口已被其他服务占用，请先关闭占用服务。');
-    if (state === 'ours' && existsSync(pidFile)) {
+    let state = await inspectService(client);
+    if ((state === 'ours' || state === 'outdated') && existsSync(pidFile)) {
       let record;
       try { record = JSON.parse(readFileSync(pidFile, 'utf8')); } catch { /* Ignore a damaged stale record. */ }
-      if (record && (record.version !== version || record.node !== node)) {
+      if (record?.version && (record.version !== version || record.node !== node)) {
         let command = '';
         try { command = execFileSync('/bin/ps', ['-ww', '-p', String(record.pid), '-o', 'command='], { encoding: 'utf8' }); } catch { /* It may already have exited. */ }
         if (matchesTrackedCommand(record, command)) {
           process.kill(record.pid, 'SIGTERM');
-          for (let attempt = 0; attempt < 30 && state === 'ours'; attempt += 1) {
+          for (let attempt = 0; attempt < 30; attempt += 1) {
             await sleep(200);
-            state = await inspectService();
+            state = await inspectService(client);
+            if (state === 'absent' || state === 'other') break;
           }
           if (state === 'ours') throw new Error('旧版服务仍在退出，请稍后重试。');
         }
       }
     }
-    if (state !== 'ours') {
+    checkCompatibility(state);
+    if (state === 'absent') {
       const stdout = openSync(join(logs, 'server.out.log'), 'a', 0o600);
       const stderr = openSync(join(logs, 'server.err.log'), 'a', 0o600);
       let startError;
@@ -79,9 +88,9 @@ export async function launch() {
       const deadline = Date.now() + 30_000;
       while (Date.now() < deadline) {
         if (startError) throw startError;
-        state = await inspectService();
+        state = await inspectService(client);
+        checkCompatibility(state);
         if (state === 'ours') break;
-        if (state === 'other') throw new Error('3777 端口已被其他服务占用。');
         if (child.exitCode !== null || child.signalCode) throw new Error('服务启动失败，请查看应用数据目录中的 logs/server.err.log。');
         await sleep(500);
       }

@@ -34,7 +34,8 @@ async function fixture(mkv = false) {
   const media = createMediaLibrary(repo, qb, { root, trashDir, forgetEpisode });
   const app = buildApp({
     staticRoot: null, dashboard: {} as DashboardService, auth: {} as OAuthManager, apiToken: 'fixture',
-    rss: { allowedClients: ['127.0.0.1', '127.0.0.2'], media, downloads: {} as RssDownloads, lookup: async () => ({ candidates: [] }) }
+    managementClients: ['127.0.0.1', '127.0.0.2'],
+    rss: { media, downloads: {} as RssDownloads, lookup: async () => ({ candidates: [] }) }
   });
   cleanup.push(async () => app.close());
   const list = await app.inject({ url: '/api/media', headers });
@@ -274,6 +275,80 @@ describe('managed media', () => {
     ] });
     expect((await app.inject({ method: 'DELETE', url, headers })).statusCode).toBe(409);
     expect(qb.detach).not.toHaveBeenCalled();
+  });
+
+  it.each(['missing', 'empty', 'not-directory', 'missingFiles'])('recovers a cached file after a root outage (%s)', async mode => {
+    const { root, media, repo, qb, task, id, app, url } = await fixture();
+    const index = await repo.getSetting('planner_media_v1');
+    const link = new URL((await app.inject({ method: 'POST', url: url + '/link', headers })).json().url);
+    qb.tasks.mockResolvedValue(mode === 'missingFiles' ? [{ ...task, state: 'missingFiles' }] : []);
+    await rename(root, root + '-detached');
+    try {
+      if (mode === 'empty') await mkdir(root);
+      if (mode === 'not-directory') await writeFile(root, 'unavailable');
+      expect((await media.list()).files.filter(file => file.ready)).toEqual([]);
+      expect((await app.inject(link.pathname + link.search)).statusCode).toBe(404);
+      expect((await app.inject({ method: 'DELETE', url, headers })).statusCode).toBe(404);
+      expect(await repo.getSetting('planner_media_v1')).toBe(index);
+      expect(qb.detach).not.toHaveBeenCalled();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rename(root + '-detached', root);
+    }
+    qb.tasks.mockRejectedValue(new Error('offline'));
+    expect((await createMediaLibrary(repo, qb, { root }).list()).files).toMatchObject([{ id, ready: true }]);
+  });
+
+  it.skipIf(process.platform !== 'darwin')('preserves only authorized WebDAV clones across an empty mount and restart', async () => {
+    const { root, qb, repo, task } = await fixture();
+    const vlcRoot = root + '-shared';
+    cleanup.push(() => rm(vlcRoot, { recursive: true, force: true }));
+    await mkdir(vlcRoot, { mode: 0o700 });
+    const options = { root, vlcRoot, webdav: { url: 'https://dav.invalid/', username: 'demo' } };
+    const folder = join(root, '1', '23');
+    const path = join(folder, 'second.mp4');
+    await mkdir(folder);
+    await writeFile(path, 'second');
+    const [row] = await repo.listSubjectProgressEpisodes();
+    const rows = vi.spyOn(repo, 'listSubjectProgressEpisodes').mockResolvedValue([row, { ...row, id: 23, sort: 4 }]);
+    qb.tasks.mockResolvedValue([task, { ...task, hash: 'b'.repeat(40), savePath: folder, contentPath: path }]);
+    const [kept, revoked] = (await createMediaLibrary(repo, qb, options).list()).files;
+    const old = root + '-unmounted';
+    await rename(root, old);
+    try {
+      await mkdir(root);
+      await writeFile(join(root, '.DS_Store'), 'mount placeholder');
+      qb.tasks.mockResolvedValue([]);
+      rows.mockResolvedValue([row]);
+      const fresh = createMediaLibrary(repo, qb, options);
+      expect((await fresh.list()).files).toEqual([]);
+      await expect(fresh.open(kept.id)).rejects.toMatchObject({ statusCode: 404 });
+      expect(await readFile(join(vlcRoot, kept.webdavPath!), 'utf8')).toBe('0123456789');
+      await expect(readFile(join(vlcRoot, revoked.webdavPath!))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rename(old, root);
+    }
+    const restored = createMediaLibrary(repo, qb, options);
+    expect((await restored.list()).files).toEqual([kept]);
+    await expect(restored.open(revoked.id)).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it('does not resurrect a previously finished task that became partial while the root was unavailable', async () => {
+    const { root, media, repo, qb, task, id } = await fixture();
+    const old = root + '-detached';
+    await rename(root, old);
+    try {
+      task.progress = 0.2;
+      task.state = 'downloading';
+      expect((await media.list()).files).toMatchObject([{ ready: false, progress: 0.2 }]);
+    } finally {
+      await rename(old, root);
+    }
+    qb.tasks.mockRejectedValue(new Error('offline'));
+    const fresh = createMediaLibrary(repo, qb, { root });
+    expect((await fresh.list()).files).toEqual([]);
+    await expect(fresh.open(id)).rejects.toMatchObject({ statusCode: 404 });
   });
 
   it('never serves a partial file, changed inode, symbolic link, hard link or ambiguous pack', async () => {

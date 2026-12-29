@@ -12,7 +12,8 @@ const key = 'planner_vlc_clones_v1';
 // descriptors. Pass names and metadata as JSON, never as shell commands.
 const cloneOnMac = String.raw`
 import ctypes, errno, itertools, json, os, stat, sys
-root, before, wanted = json.load(sys.stdin)
+root, before, wanted, retained = json.load(sys.stdin)
+retained = set(retained)
 dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 clone = ctypes.CDLL(None, use_errno=True).fclonefileat
 def directory(path):
@@ -176,7 +177,7 @@ for row in wanted.values():
 # Never discard a still-wanted clone until its replacement is available.
 exported = {r['id'] for r in after}
 for old in current.values():
-    if old['id'] in wanted and old['id'] not in exported:
+    if old['id'] in retained or (old['id'] in wanted and old['id'] not in exported):
         after.append(old)
         continue
     try:
@@ -200,7 +201,7 @@ if errors: print(errors[0])
 
 export function createVlcLibrary(root: string, repository: Pick<SyncRepository, 'getSetting' | 'setSetting'>) {
   return {
-    async sync(entries: Iterable<Entry>): Promise<Map<string, string>> {
+    async sync(entries: Iterable<Entry>, retained: string[] = []): Promise<Map<string, string>> {
       if (process.platform !== 'darwin' || root === sep || resolve(root) !== root || await realpath(root) !== root) {
         throw new Error('VLC 目录必须是 Mac 上独立的真实绝对目录。');
       }
@@ -217,7 +218,7 @@ export function createVlcLibrary(root: string, repository: Pick<SyncRepository, 
       }
       const previous = await repository.getSetting(key) ?? '[]';
       if (!wanted.length && previous === '[]') return new Map();
-      const input = '[' + JSON.stringify(root) + ',' + previous + ',' + JSON.stringify(wanted) + ']';
+      const input = '[' + JSON.stringify(root) + ',' + previous + ',' + JSON.stringify(wanted) + ',' + JSON.stringify(retained) + ']';
       const [next, failure] = (await new Promise<string>((done, reject) => {
         // Keep nanosecond timestamps in the Python-generated JSON to avoid rounding them.
         const child = execFile('/usr/bin/python3', ['-I', '-S', '-c', cloneOnMac], {

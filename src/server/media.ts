@@ -36,6 +36,23 @@ function identity(path: string, stat: Stats) {
   return createHash('sha256').update(JSON.stringify([path, stat.dev, stat.ino, stat.size, stat.mtimeMs])).digest('hex');
 }
 
+function completeTask(task: QbTask) {
+  return task.progress >= 1 && /^(uploading|stoppedUP|pausedUP|queuedUP|stalledUP|forcedUP)$/i.test(task.state);
+}
+
+function ownsPath(task: QbTask, folder: string, path: string) {
+  return task.savePath === folder && (path === task.contentPath || path.startsWith(task.contentPath + sep));
+}
+
+// An unmounted volume can leave an empty directory. Check only previously indexed subjects.
+async function hasIndexedFolder(root: string, saved: RecordRow[]) {
+  for (const id of new Set(saved.map(row => row.subjectId))) {
+    const path = join(root, String(id));
+    if (await realpath(path).catch(() => '') === path && (await lstat(path).catch(() => null))?.isDirectory()) return true;
+  }
+  return false;
+}
+
 async function inspect(path: string, base: string) {
   if (!path.startsWith(base + sep) || resolve(path) !== path || !mime(path)) return;
   const info = await lstat(path).catch(() => null);
@@ -69,12 +86,12 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
   let webdavPaths = new Map<string, string>();
   let lastExport = '';
   let nextCheck = 0;
-  async function updateVlc() {
+  async function updateVlc(retained: string[] = []) {
     if (!vlc) return;
-    const snapshot = JSON.stringify([...entries.values()].map(({ file }) => [file.id, file.title, file.episode]).sort());
+    const snapshot = JSON.stringify([retained, [...entries.values()].map(({ file }) => [file.id, file.title, file.episode]).sort()]);
     if (snapshot === lastExport && Date.now() < nextCheck) return;
     try {
-      webdavPaths = await vlc.sync(entries.values());
+      webdavPaths = await vlc.sync(entries.values(), retained);
       lastExport = snapshot;
       nextCheck = Date.now() + 5 * 60_000;
     } catch {
@@ -114,7 +131,7 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
       records.push({ ...row, id: file.id });
       files.push(file);
     }
-    const active = new Set(tasks?.map(task => task.hash));
+    const active = new Map(tasks?.map(task => [task.hash, task]));
     for (const row of saved) if (!active.has(row.hash)) await add(row);
     for (const task of tasks ?? []) {
       const ids = relative(root, task.savePath).split(sep);
@@ -123,7 +140,7 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
       if (task.savePath !== base(subjectId, episodeId)) continue;
       const details = await info(subjectId, episodeId);
       if (!details) continue;
-      if (task.progress < 1 || !/^(uploading|stoppedUP|pausedUP|queuedUP|stalledUP|forcedUP)$/i.test(task.state)) {
+      if (!completeTask(task)) {
         files.push({ ...details, id: 'task-' + task.hash, ready: false, progress: task.progress, size: task.size,
           filename: basename(task.name) });
         continue;
@@ -131,11 +148,25 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
       const candidates = await videos(task.contentPath, task.savePath);
       if (candidates.length === 1) await add({ id: '', hash: task.hash, subjectId, episodeId, path: candidates[0] });
     }
-    const serialized = JSON.stringify(records);
+    // Preserve the index and verified clones during a root outage. Only freshly inspected files enter the player.
+    const rootOffline = !records.length && saved.length > 0 && !await hasIndexedFolder(root, saved);
+    if (rootOffline) {
+      for (const row of saved) {
+        const task = active.get(row.hash);
+        const folder = base(row.subjectId, row.episodeId);
+        if (!row.path.startsWith(folder + sep) || resolve(row.path) !== row.path) continue;
+        if (task) {
+          const missing = task.state === 'missingFiles' && task.progress === 1;
+          if (!ownsPath(task, folder, row.path) || (!completeTask(task) && !missing)) continue;
+        }
+        if (await info(row.subjectId, row.episodeId)) records.push(row);
+      }
+    }
+    const serialized = rootOffline && records.length === saved.length ? stored : JSON.stringify(records);
     if (serialized !== stored) await repo.setSetting(indexKey, serialized);
     entries.clear();
     for (const [key, value] of next) entries.set(key, value);
-    if (tasks) await updateVlc();
+    if (tasks || rootOffline) await updateVlc(rootOffline ? records.map(row => row.id) : []);
     if (options.webdav) {
       for (const file of files) {
         const path = webdavPaths.get(file.id);
@@ -180,8 +211,9 @@ export function createMediaLibrary(repo: Store, qb: Client, options: Options) {
         if (await realpath(trash).catch(() => '') !== trash) throw conflict('无法访问废纸篓，文件已保留。');
         const task = (await qb.tasks()).find(row => row.hash === hash);
         if (task) {
-          if (task.progress < 1 || task.savePath !== base(file.subjectId, file.episodeId) ||
-              !(path === task.contentPath || path.startsWith(task.contentPath + sep))) throw conflict('下载任务发生变化，请刷新。');
+          if (task.progress < 1 || !ownsPath(task, base(file.subjectId, file.episodeId), path)) {
+            throw conflict('下载任务发生变化，请刷新。');
+          }
           await qb.detach(hash);
         }
         if ((await inspect(path, base(file.subjectId, file.episodeId)))?.id !== id) throw unavailable();

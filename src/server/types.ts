@@ -1,4 +1,6 @@
 export type AuthStatus = {
+  canManageAccount?: boolean;
+  buildId?: string;
   authenticated: boolean;
   username: string | null;
   nickname: string | null;
