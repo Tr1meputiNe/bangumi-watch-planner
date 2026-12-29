@@ -113,6 +113,27 @@ describe('dashboard service', () => {
     } finally { repo.close(); }
   });
 
+  it.each([429, 503, 403])('keeps background recovery only for temporary partial failures (HTTP %i)', async status => {
+    const repo = repository();
+    const getSubjectEpisodes = vi.fn<BangumiClient['getSubjectEpisodes']>()
+      .mockRejectedValueOnce(new BangumiApiError('private', status))
+      .mockResolvedValue({ total: 0, data: [] });
+    const bgm = client({
+      getAnimeCollections: async (_, type) => type === 3 ? { total: 2, data: [1, 2].map(id => ({
+        subject_id: id, type, ep_status: 0, subject: { id, name: '测试', eps: 12 }
+      })) } : { total: 0, data: [] },
+      getSubjectEpisodes
+    });
+    const service = createDashboardService({ auth: authStatus(), client: bgm, repository: repo });
+    expect((await service.syncNow('full')).subjectsFailed).toBe(1);
+    expect((await service.getSyncDiagnostics()).retryPending).toBe(status !== 403);
+    expect(Boolean(service.getSyncStatus().retryPending)).toBe(status !== 403);
+
+    await service.syncNow();
+    expect((await service.getSyncDiagnostics()).retryPending).toBe(false);
+    expect(service.getSyncStatus().retryPending).not.toBe(true);
+  });
+
   it('publishes recovery even when the successful sync changed no subjects', async () => {
     const listener = vi.fn();
     const syncCollections = vi.fn().mockRejectedValueOnce(new BangumiApiError('private', 429))
@@ -453,15 +474,16 @@ describe('dashboard service', () => {
     expect(searchAnimeSubjects).toHaveBeenCalledWith('测试');
   });
 
+  const historyRow = (id: number, type = 2) => ({ subject_id: id, type, ep_status: 12, subject: { id, name: '同名作品' } });
+
   it('recognizes older completed and dropped anime by id across pages without importing them into the planner', async () => {
     const auth = authStatus();
     const repo = repository();
-    const pageRow = (id: number, type: number) => ({ subject_id: id, type, ep_status: 12, subject: { id, name: '同名作品' } });
     const rows = [701, 702, 703].map(id => ({ id, name: '同名作品', nameCn: '', airDate: '', eps: 12, image: null, url: '' }));
     const getAnimeCollections = vi.fn<BangumiClient['getAnimeCollections']>(async (username, type, limit, offset) => {
       if (username !== 'sai') return { total: 0, data: [] };
-      if (type === 5) return { total: 1, data: [pageRow(702, 5)] };
-      const all = [...Array.from({ length: 100 }, (_, i) => pageRow(i + 1, 2)), pageRow(701, 2)];
+      if (type === 5) return { total: 1, data: [historyRow(702, 5)] };
+      const all = [...Array.from({ length: 100 }, (_, i) => historyRow(i + 1)), historyRow(701)];
       return { total: all.length, data: all.slice(offset, offset + limit) };
     });
     const service = createDashboardService({ auth, client: client({ getAnimeCollections, searchAnimeSubjects: async () => rows }), repository: repo });
@@ -480,6 +502,46 @@ describe('dashboard service', () => {
     expect(await repo.getSubject(701)).toBeNull();
     auth.getAuthStatus.mockResolvedValue({ authenticated: true, username: 'other', nickname: 'Other', lastSyncAt: null });
     expect((await service.searchAnimeSubjects('同名'))[0]).toMatchObject({ collectionType: null, watchAction: 'add' });
+  });
+
+  it('keeps older history rows with only one subject ID and no category metadata', async () => {
+    const watched = historyRow(51);
+    const dropped = historyRow(52, 5);
+    Reflect.deleteProperty(watched, 'subject');
+    Reflect.deleteProperty(watched, 'type');
+    Reflect.deleteProperty(dropped, 'subject_id');
+    const bgm = client({
+      getAnimeCollections: async (_, type) => ({ total: 1, data: [type === 2 ? watched : dropped] }),
+      searchAnimeSubjects: async () => [51, 52].map(id => ({ id, name: '测试', nameCn: '', airDate: '', eps: 12, image: null, url: '' }))
+    });
+    const service = createDashboardService({ auth: authStatus(), client: bgm, repository: repository() });
+    expect((await service.searchAnimeSubjects('测试')).map(hit => hit.watchActionLabel)).toEqual(['已看过', '已抛弃']);
+  });
+
+  it.each([
+    { fault: 'duplicate', page: { data: [historyRow(50)] } },
+    { fault: 'offset', page: { offset: 0 } },
+    { fault: 'total', page: { total: 50, data: [] } },
+    { fault: 'id', page: { data: [{ ...historyRow(51), subject_id: 52 }] } },
+    { fault: 'collection type', page: { data: [historyRow(51, 5)] } },
+    { fault: 'subject_type', page: { data: [{ ...historyRow(51), subject_type: 1 }] } },
+    { fault: 'subject.type', page: { data: [{ ...historyRow(51), subject: { id: 51, name: '测试', type: 1 } }] } }
+  ])('discards inconsistent history pages and retries the next search ($fault)', async ({ page }) => {
+    let broken = true;
+    const bgm = client({
+      searchAnimeSubjects: async () => [{ id: 51, name: '测试', nameCn: '', airDate: '', eps: 12, image: null, url: '' }],
+      getAnimeCollections: async (_, type, limit, offset) => {
+        if (type === 5) return { total: 0, data: [] };
+        if (!offset) return { total: 51, data: Array.from({ length: limit }, (_, i) => historyRow(i + 1)) };
+        return { total: 51, offset, data: [historyRow(51)], ...(broken ? page : {}) };
+      }
+    });
+    const service = createDashboardService({ auth: authStatus(), client: bgm, repository: repository() });
+    expect((await service.searchAnimeSubjects('测试'))[0]).toMatchObject({
+      watchAction: null, wishlistAction: null, watchActionLabel: '收藏状态暂不可用'
+    });
+    broken = false;
+    expect((await service.searchAnimeSubjects('测试'))[0].watchActionLabel).toBe('已看过');
   });
 
   it('checks both the search date and the local date before offering to start a wish', async () => {
@@ -672,6 +734,23 @@ describe('dashboard service', () => {
         clock: () => new Date('2026-09-28T00:00:00+08:00') });
       expect((await after.getWishlist('', null)).items[0]).toMatchObject({ isUpcoming: false, isCurrentSeason: true });
       expect((await after.searchAnimeSubjects('测试'))[0].watchActionLabel).toBe('开始追番');
+      expect(bgm.setSubjectCollectionType).not.toHaveBeenCalled();
+    });
+
+    it('keeps an early premiere watchable when its ID reappears next quarter', async () => {
+      const { service, getAnimeSubject, input, repo, bgm } = fixture();
+      const wish = { ...subject({ id: 601, collectionType: 1, plannerMode: null, epStatus: 0, airYear: 2026 }), airDate: '2026-06-27' };
+      await repo.upsertSubject(wish);
+      getAnimeSubject.mockResolvedValue(wish);
+      bgm.searchAnimeSubjects = async () => [wish];
+      const current = await service.getUpcomingSeason(0);
+      const card = current.items.find(item => item.name === '第一部')!;
+      await service.saveSeasonMatch({
+        seasonKey: current.seasonKey, matchKey: card.matchKey!, subjectId: wish.id, previousSubjectId: null
+      });
+      await service.saveSeasonMatch(await input('第一部', wish.id));
+      expect((await service.getWishlist('', null)).items[0]).toMatchObject({ isCurrentSeason: true, isUpcoming: false });
+      expect((await service.searchAnimeSubjects('测试'))[0].watchAction).toBe('start');
       expect(bgm.setSubjectCollectionType).not.toHaveBeenCalled();
     });
 

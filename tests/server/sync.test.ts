@@ -569,7 +569,7 @@ describe('syncAnimeCollections', () => {
     });
 
     expect(result).toEqual({
-      subjectsSynced: 2, episodesSynced: 0, subjectsFailed: 1,
+      subjectsSynced: 2, episodesSynced: 0, subjectsFailed: 1, retryPending: true,
       failures: [{ subjectId: 2, subjectName: '番剧 2', error: 'Bangumi 请求过于频繁，请稍后重试' }]
     });
     expect(setSetting).toHaveBeenCalledWith('last_error', '1 部同步失败，保留旧缓存：番剧 2：Bangumi 请求过于频繁，请稍后重试');
@@ -598,6 +598,16 @@ describe('syncAnimeCollections', () => {
     });
 
     expect(result.changedSubjectIds).toEqual([1]);
+  });
+
+  it('reports a temporary outage even when another episode request was already refused', async () => {
+    const outage = new BangumiApiError('connection reset', 502, undefined, 'network');
+    const client = bangumiClient({
+      getAnimeCollections: async (_, type) => type === 3
+        ? { total: 2, data: [collection(1, 3), collection(2, 3)] } : { total: 0, data: [] },
+      getSubjectEpisodes: vi.fn().mockRejectedValueOnce(new BangumiApiError('denied', 403)).mockRejectedValueOnce(outage)
+    });
+    await expect(syncAnimeCollections({ username: 'sai', client, repository: syncRepository() })).rejects.toBe(outage);
   });
 
   it.each([401, 429, 504])('preserves the actual HTTP %s cause when every episode collection request fails', async (status) => {

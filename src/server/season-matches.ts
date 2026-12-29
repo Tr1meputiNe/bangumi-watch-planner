@@ -60,6 +60,8 @@ export async function readConfirmedPremieres(repository: Store, seasons: string[
       throw error;
     }
     for (const id of Object.values(saved)) {
+      // Callers pass the current season first. A later appearance cannot postpone the premiere.
+      if (matches.has(id)) continue;
       matches.set(id, { seasonKey, date: (await cachedDate(repository, id)).date });
     }
   }

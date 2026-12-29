@@ -271,11 +271,13 @@ export type BangumiUser = {
 
 export type BangumiSubjectCollection = {
   subject_id: number;
+  subject_type?: number;
   type: number;
   ep_status: number;
   updated_at?: number | string;
   subject: {
     id: number;
+    type?: number;
     name: string;
     name_cn?: string;
     date?: string | null;
@@ -450,6 +452,7 @@ export type SyncResult = {
   subjectsSynced: number;
   episodesSynced: number;
   subjectsFailed?: number;
+  retryPending?: boolean;
   failures?: Array<{ subjectId: number; subjectName: string; error: string }>;
   changedSubjectIds?: number[];
   mode?: SyncMode;

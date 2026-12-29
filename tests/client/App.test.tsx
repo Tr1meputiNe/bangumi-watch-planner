@@ -2154,6 +2154,33 @@ describe('remote connection recovery', () => {
     expect(streams).toHaveLength(2);
   });
 
+  it('keeps a manual sync accepted while the event stream reconnects', async () => {
+    const { fetchMock } = server();
+    const normalFetch = fetchMock.getMockImplementation()!;
+    let accept!: (response: Response) => void;
+    fetchMock.mockImplementation((input, init) => input === '/api/sync'
+      ? new Promise<Response>((resolve) => { accept = resolve; })
+      : normalFetch(input, init));
+    const streams: { onerror?: () => void; onopen?: () => void }[] = [];
+    vi.stubGlobal('EventSource', class {
+      onopen?: () => void;
+      constructor() { streams.push(this); }
+      close() {}
+    });
+    render(<App />);
+    await waitFor(() => expect(streams).toHaveLength(1));
+    vi.useFakeTimers();
+    await act(async () => {
+      streams[0].onerror?.();
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    fireEvent.click(screen.getByRole('button', { name: '立即同步' }));
+    await act(async () => { streams[1].onopen?.(); });
+    await act(async () => { accept(Response.json({ ...runningSyncStatus(), totalSubjects: 4 }, { status: 202 })); });
+    expect(screen.getByRole('button', { name: '同步中 0/4' })).toBeDisabled();
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/sync')).toHaveLength(1);
+  });
+
   it('does not independently poll connection state while no sync runs', async () => {
     vi.useFakeTimers();
     const { fetchMock } = server();

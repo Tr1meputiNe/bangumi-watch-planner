@@ -246,15 +246,17 @@ export function createBangumiClient(deps: BangumiClientDeps): BangumiClient {
     if (!page.success) throw invalidData('Bangumi 搜索', page.error);
     const { data, total } = page.data;
     if (!data && total !== 0) throw subjectError('Bangumi 搜索数据异常（data 为空）。', 502);
-    const results: AnimeSearchSubject[] = [];
+    const results = new Map<number, AnimeSearchSubject>();
     let invalid: Error | undefined;
     for (const [index, value] of (data ?? []).entries()) {
       const subject = subjectDetails.safeParse(value);
       if (!subject.success) invalid ??= invalidData('Bangumi 搜索', subject.error, index);
-      else if (subject.data.type === 2) results.push(mapSearchResult(subject.data));
+      else if (subject.data.type === 2 && !results.has(subject.data.id)) {
+        results.set(subject.data.id, mapSearchResult(subject.data));
+      }
     }
-    if (!results.length && invalid) throw invalid;
-    return results;
+    if (!results.size && invalid) throw invalid;
+    return [...results.values()];
   }
 
   return {

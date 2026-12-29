@@ -16,6 +16,7 @@ import type {
 } from './types.js';
 import { BangumiApiError } from './bangumi-client.js';
 import { getSafeSyncErrorMessage } from './sync-errors.js';
+import { isTemporaryOutage } from './operation-queue.js';
 import { RESET_BROADCAST_FINGERPRINT, watchedEpisodeCount } from './db.js';
 import { isValidDateString } from './reminders.js';
 import { nearestWeekdayShift, shiftAirDate, todayInShanghai, weekdayFromDate } from '../shared/date.js';
@@ -75,7 +76,8 @@ export async function syncAnimeCollections({
   let subjectsSynced = 0;
   let episodesSynced = 0;
   let subjectsFailed = 0;
-  let firstSubjectError: BangumiApiError | null = null;
+  let firstSubjectError: BangumiApiError | undefined;
+  let retryableSubjectError: BangumiApiError | undefined;
   const failures: NonNullable<SyncResult['failures']> = [];
   let broadcastCatalog: BroadcastCatalog | null = null;
   let broadcastOverrides: BroadcastOverride[] = [];
@@ -310,6 +312,7 @@ export async function syncAnimeCollections({
         if (deferProtected(subjectIdOf(entry.collection))) return;
         await repository.invalidateCollectionSnapshot(subjectIdOf(entry.collection));
         firstSubjectError ??= error;
+        if (isTemporaryOutage(error)) retryableSubjectError ??= error;
         failures.push({
           subjectId: subjectIdOf(entry.collection),
           subjectName: entry.collection.subject.name_cn || entry.collection.subject.name || `番剧 #${subjectIdOf(entry.collection)}`,
@@ -322,7 +325,7 @@ export async function syncAnimeCollections({
     }
   );
   if (firstSubjectError && episodeSubjectsSynced === 0) {
-    throw firstSubjectError;
+    throw retryableSubjectError ?? firstSubjectError;
   }
 
   if (freshMetadata) await repository.setSetting(BROADCAST_REFRESH_SETTING, 'false');
@@ -335,6 +338,7 @@ export async function syncAnimeCollections({
   const result: SyncResult = {
     subjectsSynced,
     episodesSynced,
+    ...(retryableSubjectError ? { retryPending: true } : {}),
     ...(subjectsFailed ? { subjectsFailed, failures } : {})
   };
   if (mode) {

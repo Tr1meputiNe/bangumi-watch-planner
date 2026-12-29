@@ -898,6 +898,15 @@ describe('Bangumi client', () => {
     expect((await client.searchAnimeSubjects('test')).map(result => result.id)).toEqual([3]);
   });
 
+  it('returns each valid search ID once in upstream order', async () => {
+    const hit = { id: 3, type: 2, name: '动画' };
+    const fetch = vi.fn(async () => Response.json({ data: [
+      { ...hit, type: 1 }, hit, { ...hit, id: 2 }, { ...hit, name: '别名' }
+    ] }));
+    const client = createBangumiClient({ fetch, getAccessToken: async () => 'token', userAgent: 'test' });
+    expect((await client.searchAnimeSubjects('test')).map(({ id, name }) => [id, name])).toEqual([[3, '动画'], [2, '动画']]);
+  });
+
   it('searches only anime subjects', async () => {
     const fetch = vi.fn(async () => Response.json({
       total: 1,

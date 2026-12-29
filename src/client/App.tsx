@@ -275,6 +275,8 @@ export default function App() {
   }, [searchOpen, refreshAnimeSearch]);
 
   const refreshSyncStatus = useCallback(() => {
+    // A startup or reconnect read can still report idle before the manual POST is accepted.
+    if (syncStartingRef.current) return;
     const requestVersion = ++syncRequestVersion.current;
     void getSyncStatus()
       .then((nextStatus) => {

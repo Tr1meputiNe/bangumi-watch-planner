@@ -116,7 +116,9 @@ export function createDashboardService({
         onProgress,
         mode
       });
-      if (await repository.getSetting('sync_retry_pending') === 'true') {
+      if (result.retryPending) {
+        await repository.setSetting('sync_retry_pending', 'true');
+      } else if (await repository.getSetting('sync_retry_pending') === 'true') {
         await repository.setSetting('sync_retry_pending', 'false');
         operationQueue?.notifyOnline();
       }
@@ -768,6 +770,7 @@ export function createDashboardService({
             state: 'idle',
             completedAt: clock().toISOString(),
             error: null,
+            retryPending: result.retryPending,
             processedSubjects: result.subjectsSynced + (result.subjectsFailed ?? 0),
             totalSubjects: Math.max(syncStatus.totalSubjects, result.subjectsSynced + (result.subjectsFailed ?? 0)),
             result
@@ -1171,10 +1174,21 @@ function createCollectionHistory(client: BangumiClient) {
     const history: History = { byId: new Map(), byPremiere: new Map() };
     await Promise.all(([2, 5] as const).map(async type => {
       let offset = 0;
-      while (true) {
+      let total = Infinity;
+      while (offset < total) {
         const page = await client.getAnimeCollections(username, type, 50, offset);
+        if (!offset) total = page.total;
+        if (page.total !== total || (page.offset !== undefined && page.offset !== offset)
+          || offset + page.data.length > total || (!page.data.length && offset < total)) {
+          throw new Error('收藏分页数据不完整');
+        }
         for (const item of page.data) {
-          const id = item.subject_id ?? item.subject.id;
+          const id = item.subject_id ?? item.subject?.id;
+          // Older entries may omit metadata, but conflicting IDs or types cannot confirm an anime's status.
+          if (!Number.isSafeInteger(id) || id <= 0 || history.byId.has(id) || (item.subject?.id ?? id) !== id
+            || (item.type ?? type) !== type || (item.subject_type ?? 2) !== 2 || (item.subject?.type ?? 2) !== 2) {
+            throw new Error('收藏条目数据不一致');
+          }
           history.byId.set(id, type);
           if (!item.subject) continue;
           const { name, name_cn, date } = item.subject;
@@ -1188,8 +1202,6 @@ function createCollectionHistory(client: BangumiClient) {
           }
         }
         offset += page.data.length;
-        if (offset >= page.total) break;
-        if (!page.data.length) throw new Error('收藏分页数据不完整');
       }
     }));
     return history;
