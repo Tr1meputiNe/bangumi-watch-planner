@@ -17,7 +17,7 @@ import type {
 import { BangumiApiError } from './bangumi-client.js';
 import { getSafeSyncErrorMessage } from './sync-errors.js';
 import { isTemporaryOutage } from './operation-queue.js';
-import { RESET_BROADCAST_FINGERPRINT, watchedEpisodeCount } from './db.js';
+import { progressEpisodesFor, RESET_BROADCAST_FINGERPRINT, watchedEpisodeCount } from './db.js';
 import { isValidDateString } from './reminders.js';
 import { nearestWeekdayShift, shiftAirDate, todayInShanghai, weekdayFromDate } from '../shared/date.js';
 import { earliestPremiereDate, firstDateOfSeason, nextSeasonKey, previousSeasonKey, seasonKeyForDate } from './season-window.js';
@@ -240,9 +240,7 @@ export async function syncAnimeCollections({
       const reuseTimes = !freshMetadata && snapshots.get(subject.id)?.fingerprint !== RESET_BROADCAST_FINGERPRINT;
       const episodes = await getAllSubjectEpisodes(client, subject, broadcastSchedules, reuseTimes ? previousEpisodes : []);
       if (deferProtected(subject.id)) return;
-      const mainCount = mainEpisodeCount(episodes);
-      // Even a numbered special can count toward progress only after its preceding main episodes.
-      if (!mainCount && (previousEpisodes.length || collection.ep_status > 0)) throw invalidPage();
+      const eps = validatedEpisodeTotal(subject, episodes, previousEpisodes);
       const remoteWatchTime = episodes
         .filter((episode) => episode.collectionType === 2
           && (!existing?.lastWatchedAt || previousTypes.get(episode.id) !== 2))
@@ -250,7 +248,6 @@ export async function syncAnimeCollections({
         .filter((time): time is string => time !== null)
         .sort()
         .at(-1);
-      const apiTotal = collection.subject.eps ?? 0;
       const confirmedSeason = match && airDate && isValidDateString(airDate) && airDate <= today
         && (match.seasonKey === current ? airDate >= earliestPremiereDate(current) : isEarlyPremiere(match.seasonKey, airDate, today));
       if (classification.plannerMode === 'backlog' && confirmedSeason) {
@@ -263,7 +260,6 @@ export async function syncAnimeCollections({
         && (isStillUpdating(episodes, today) || (airDate && isValidDateString(airDate) && airDate >= today))
         ? { ...classification, plannerMode: 'seasonal' as const }
         : classification;
-      const eps = Math.max(apiTotal, collection.ep_status, mainCount, highestMainEpisodeNumber(episodes));
       await repository.upsertSubject({
         ...subject,
         ...resolvedClassification,
@@ -271,7 +267,7 @@ export async function syncAnimeCollections({
         epStatus: watchedEpisodeCount({ id: subject.id, eps }, episodes),
         airDate,
         airYear,
-        totalEpisodesKnown: apiTotal > 0,
+        totalEpisodesKnown: subject.eps > 0,
         completedAt: null
       });
       if (deferProtected(subject.id)) return;
@@ -686,8 +682,22 @@ function mapEpisode(
   };
 }
 
-function mainEpisodeCount(episodes: EpisodeRow[]): number {
-  return episodes.filter((episode) => episode.episodeType === 0).length;
+function validatedEpisodeTotal(subject: SyncedSubject, episodes: EpisodeRow[], previous: EpisodeRow[]) {
+  const mainCount = episodes.filter(ep => ep.episodeType === 0).length;
+  const eps = Math.max(subject.eps, subject.epStatus, mainCount, highestMainEpisodeNumber(episodes));
+  if (!mainCount && (previous.length || subject.epStatus > 0)) throw invalidPage();
+  if (mainCount >= previous.length) return eps;
+
+  // Count a recognized special finale, but don't let unrelated extras mask missing episodes.
+  const progress = progressEpisodesFor({ id: subject.id, eps }, episodes);
+  if (progress.length >= previous.length) return eps;
+  if (progress.length < subject.epStatus) throw invalidPage();
+
+  // Accept a corrected season length. Otherwise a short page must not erase local reminders.
+  if (subject.eps > 0 && subject.eps < previous.length) return eps;
+  const ids = new Set(progress.map(ep => ep.id));
+  if (previous.some(ep => (ep.snoozedUntil || ep.dismissedAt) && !ids.has(ep.id))) throw invalidPage();
+  return eps;
 }
 
 function highestMainEpisodeNumber(episodes: EpisodeRow[]): number {

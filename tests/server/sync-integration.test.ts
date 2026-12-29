@@ -102,6 +102,46 @@ describe('collection sync integration', () => {
     expect(await repository.listEpisodes(101)).toEqual(cached);
   });
 
+  it.each([
+    { progress: 2, remaining: 1, special: false },
+    { progress: 2, remaining: 1, special: true },
+    { progress: 1, remaining: 2, special: false }
+  ])('preserves a truncated season with $remaining regular episodes and $progress watched (special $special)', async ({ progress, remaining, special }) => {
+    const today = '2026-07-19';
+    const full = mainEpisodes(101, 3);
+    for (const entry of full.slice(0, progress)) entry.type = 2;
+    const data = full.slice(0, remaining);
+    if (special) data.push(episodeCollection(9999, 101, 1, 1));
+    const getSubjectEpisodes = vi.fn(async () => ({ total: full.length, data: full }));
+    const summary = { ...collection(101, 3, 3), ep_status: progress };
+    const client = clientFor({ 1: [], 3: [summary], 4: [] }, catalogFor(today), { getSubjectEpisodes });
+    const deps = { username: 'sai', client, repository, today };
+    await syncAnimeCollections(deps);
+    if (!special) await repository.snoozeEpisodeUntil(full[2].episode.id, '2026-07-20');
+    const saved = await repository.listEpisodes(101);
+
+    getSubjectEpisodes.mockResolvedValueOnce({ total: data.length, data });
+    await expect(syncAnimeCollections(deps)).rejects.toMatchObject({ kind: 'invalid-response' });
+    expect((await repository.getSubject(101))?.epStatus).toBe(progress);
+    expect(await repository.listEpisodes(101)).toEqual(saved);
+    expect((await syncAnimeCollections({ ...deps, mode: 'incremental' })).changedSubjectIds).toEqual([101]);
+    expect(await repository.listEpisodes(101)).toEqual(saved);
+  });
+
+  it('accepts a corrected shorter season when the declared total also shrinks', async () => {
+    const today = '2026-07-19';
+    const summary = collection(101, 3, 3);
+    const client = clientFor({ 1: [], 3: [summary], 4: [] }, catalogFor(today), {
+      getSubjectEpisodes: async () => ({ total: summary.subject.eps, data: mainEpisodes(101, summary.subject.eps) })
+    });
+    const deps = { username: 'sai', client, repository, today };
+    await syncAnimeCollections(deps);
+    await repository.dismissEpisode(mainEpisodes(101, 3)[2].episode.id, today);
+    summary.subject.eps = 2;
+    await expect(syncAnimeCollections(deps)).resolves.toMatchObject({ episodesSynced: 2 });
+    expect(await repository.listSubjectProgressEpisodes(101)).toHaveLength(2);
+  });
+
   it('retries a first sync with reported progress but no episodes even if the summary does not change', async () => {
     const today = '2026-07-19';
     const getSubjectEpisodes = vi.fn<BangumiClient['getSubjectEpisodes']>()
