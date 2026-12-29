@@ -241,6 +241,7 @@ export default function App() {
     } catch (error) {
       // Transient connection failures keep the cached view. Another build requires a fresh page.
       if (error instanceof BuildMismatchError && version === loadVersions.current.auth) {
+        syncRequestVersion.current++;
         loadVersions.current.dashboard++;
         setState({ auth: null, dashboard: null, error: error.message });
       }
