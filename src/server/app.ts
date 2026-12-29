@@ -196,7 +196,16 @@ export function buildApp({
   app.post<{ Params: { subjectId: string }; Body: { articleId?: unknown } }>(
     '/api/subjects/:subjectId/rss/download', async (request, reply) => {
       if (!rss || !canManage(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
-      await rss.downloads.download(parsePositiveInteger(request.params.subjectId), request.body?.articleId);
+      const receipt = await rss.downloads.download(parsePositiveInteger(request.params.subjectId), request.body?.articleId);
+      if (receipt === 'pending') return reply.code(202).send({ pending: true });
+      return reply.code(204).send();
+    }
+  );
+  app.post<{ Params: { subjectId: string }; Body: { url?: unknown; episodeId?: unknown; articleId?: unknown } }>(
+    '/api/subjects/:subjectId/rss/recheck', async (request, reply) => {
+      if (!rss || !canManage(request.ip)) return reply.code(403).send({ error: '此连接未启用 RSS 管理。' });
+      await rss.downloads.recheck(parsePositiveInteger(request.params.subjectId),
+        parseFeedUrl(request.body?.url), request.body?.episodeId, request.body?.articleId);
       return reply.code(204).send();
     }
   );

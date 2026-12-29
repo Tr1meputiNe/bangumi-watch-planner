@@ -37,11 +37,88 @@ function fixture(collectionType: 2 | 3 = 3) {
   const qb = {
     managed: true, items: async () => feeds,
     addFeed: vi.fn(async () => undefined), assertReady: vi.fn(async () => undefined),
-    addTorrent: vi.fn<(url: string, target?: { subjectId: number; episodeId: number }) => Promise<void>>(async () => undefined)
+    addTorrent: vi.fn<(url: string, target?: { subjectId: number; episodeId: number }) => Promise<void | 'pending'>>(async () => undefined)
   };
   const create = () => createRssDownloads(repository, qb, () => now);
-  return { qb, feeds, articles, rows, rss: create(), restart: create, advance: (mins: number) => { now = start + mins * 60_000; } };
+  return { qb, feeds, articles, rows, repository, rss: create(), restart: create, advance: (mins: number) => { now = start + mins * 60_000; } };
 }
+
+describe('asynchronous download confirmation', () => {
+  async function submitted() {
+    const context = fixture();
+    const { qb, articles, rss } = context;
+    const occupied = new Set<number>();
+    const verifyEmpty = vi.fn(async () => undefined);
+    Object.assign(qb, { occupiedEpisodes: async () => occupied, verifyEmpty });
+    articles.push(release('[A] [01] [CHS]', hash, -5), release('[B] [01] [CHS]', 'other', -5));
+    await rss.save(40, { ...subscription, backfill: true });
+    qb.addTorrent.mockResolvedValueOnce('pending');
+    const result = await rss.downloadEpisode(40, feed, 911);
+    return { ...context, occupied, verifyEmpty, result };
+  }
+
+  it('requires a separate recheck and deliberate manual submission after a pending acknowledgement', async () => {
+    const { rss, qb, advance, restart, result, verifyEmpty } = await submitted();
+    expect(result).toMatchObject({ added: 0, existing: 0, pending: 1 });
+    expect((await rss.get(40)).episodes?.[0]).toMatchObject({ queued: false, pending: true });
+    expect((await rss.get(40)).episodes?.[0].recheckId).toBeUndefined();
+    expect((await rss.get(40)).items.every(item => item.pending)).toBe(true);
+    await expect(rss.recheck(40, feed, 911, hash)).rejects.toMatchObject({ statusCode: 409 });
+    expect(verifyEmpty).not.toHaveBeenCalled();
+    advance(7 * 1440);
+    const next = restart();
+    expect((await next.get(40)).episodes?.[0]).toMatchObject({ pending: true, recheckId: hash });
+    expect((await next.downloadAll(40, feed)).pending).toBe(1);
+    await expect(next.download(40, 'other')).rejects.toMatchObject({ statusCode: 409 });
+    await next.poll();
+    expect(qb.addTorrent).toHaveBeenCalledTimes(1);
+    for (const [url, id, releaseId] of [[feed + '1', 911, hash], [feed, 912, hash], [feed, 911, 'other']] as const) {
+      await expect(next.recheck(40, url, id, releaseId)).rejects.toMatchObject({ statusCode: 409 });
+    }
+    await next.recheck(40, feed, 911, hash);
+    expect(verifyEmpty).toHaveBeenCalledExactlyOnceWith(torrent, { subjectId: 40, episodeId: 911 });
+    await expect(next.recheck(40, feed, 911, hash)).rejects.toMatchObject({ statusCode: 409 });
+    await restart().poll();
+    expect(qb.addTorrent).toHaveBeenCalledTimes(1);
+    const [first, repeat] = await Promise.all([next.downloadEpisode(40, feed, 911), next.downloadAll(40, feed)]);
+    expect(first.added).toBe(1);
+    expect(repeat.existing).toBe(1);
+    expect(qb.addTorrent).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not release late tasks, failed checks or confirmed responses', async () => {
+    const { rss, advance, occupied, verifyEmpty, qb, restart } = await submitted();
+    advance(10);
+    occupied.add(911);
+    expect((await rss.get(40)).episodes?.[0]).toMatchObject({ queued: true });
+    expect((await rss.get(40)).episodes?.[0].recheckId).toBeUndefined();
+    expect((await rss.downloadAll(40, feed)).existing).toBe(1);
+    verifyEmpty.mockRejectedValueOnce(new Error('occupied')).mockRejectedValueOnce(new Error('offline'));
+    await expect(rss.recheck(40, feed, 911, hash)).rejects.toThrow('occupied');
+    occupied.clear();
+    await expect(rss.recheck(40, feed, 911, hash)).rejects.toThrow('offline');
+    await restart().poll();
+    expect(qb.addTorrent).toHaveBeenCalledTimes(1);
+    await rss.recheck(40, feed, 911, hash);
+    await rss.download(40, hash);
+    advance(30);
+    await expect(rss.recheck(40, feed, 911, hash)).rejects.toMatchObject({ statusCode: 409 });
+    expect(qb.addTorrent).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers an unconfirmed v2.0 reservation only after checking the original request', async () => {
+    const { repository, restart, verifyEmpty, qb } = await submitted();
+    const data = JSON.parse((await repository.getSetting())!);
+    delete data[40].jobs[0].pendingSince;
+    await repository.setSetting('', JSON.stringify(data));
+    const next = restart();
+    expect((await next.get(40)).episodes?.[0].recheckId).toBe(hash);
+    await next.recheck(40, feed, 911, hash);
+    expect(verifyEmpty).toHaveBeenCalledTimes(1);
+    expect((await next.get(40)).episodes?.[0].queued).toBe(false);
+    expect(qb.addTorrent).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('release selection for the Mac library', () => {
   it('never submits a release without explicit Chinese subtitles, including manual selection and late fallback', async () => {
@@ -545,11 +622,28 @@ describe('qBittorrent 5.2 WebUI', () => {
     const { calls, qb, savePath } = api();
     expect(await qb.health()).toBe('v5.2.3');
     expect((await qb.items())[0].articles).toHaveLength(1);
-    await qb.addTorrent(torrent, { subjectId: 40, episodeId: 911 });
+    expect(await qb.addTorrent(torrent, { subjectId: 40, episodeId: 911 })).toBe('pending');
     const form = calls.find(({ path }) => path === 'torrents/add')!.params;
     expect(Object.fromEntries(form)).toMatchObject({
       urls: torrent, savepath: savePath, autoTMM: 'false', useDownloadPath: 'false', tags: 'BangumiWatchPlanner'
     });
+  });
+  it('verifies task identity and an existing empty folder without creating paths or adding a torrent', async () => {
+    const { qb, tasks, task, savePath, calls } = api();
+    const check = () => qb.verifyEmpty!(torrent, { subjectId: 40, episodeId: 911 });
+    await expect(check()).rejects.toThrow();
+    await mkdir(savePath, { recursive: true });
+    await check();
+    tasks.push({ ...task, save_path: join(root, 'other') });
+    await expect(check()).rejects.toThrow();
+    tasks[0] = { ...task, hash: 'b'.repeat(40) };
+    await expect(check()).rejects.toThrow();
+    tasks[0] = { ...task, hash: 'invalid', save_path: 'unknown' };
+    await expect(check()).rejects.toThrow();
+    tasks.length = 0;
+    await mkdir(join(savePath, 'content'));
+    await expect(check()).rejects.toThrow();
+    expect(calls.some(call => call.path === 'torrents/add')).toBe(false);
   });
   it('finds an occupied directory or active task without creating missing folders', async () => {
     const { qb, tasks, task, calls } = api();

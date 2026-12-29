@@ -96,8 +96,16 @@ export function saveSubjectRss(subjectId: number, binding: RssBinding): Promise<
   });
 }
 
-export function downloadSubjectRssArticle(subjectId: number, articleId: string): Promise<void> {
-  return api<void>(`/api/subjects/${subjectId}/rss/download`, {
+export function recheckSubjectDownload(subjectId: number, url: string, episodeId: number, articleId: string) {
+  return api<void>(`/api/subjects/${subjectId}/rss/recheck`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url, episodeId, articleId })
+  });
+}
+
+export function downloadSubjectRssArticle(subjectId: number, articleId: string) {
+  return api<{ pending: true } | undefined>(`/api/subjects/${subjectId}/rss/download`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ articleId })

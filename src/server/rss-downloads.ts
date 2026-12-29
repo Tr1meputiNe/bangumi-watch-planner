@@ -9,13 +9,16 @@ import type { EpisodeRow, SyncRepository } from './types.js';
 
 const feedHosts = new Set(['mikanime.tv', 'mikanani.me']);
 const storageKey = 'mikan_rss_bindings';
+const confirmationDelay = 5 * 60_000;
 const jobSchema = z.object({
   id: z.string(),
   url: z.string(),
   episode: z.number().nullable(),
   episodeId: z.number().int().positive().optional(),
   auto: z.boolean(),
-  sent: z.boolean()
+  sent: z.boolean(),
+  // A number is an asynchronous receipt, null is confirmed. Older records have no receipt type.
+  pendingSince: z.number().nullable().optional()
 });
 const storedSchema = bindingSchema.extend({
   since: z.number(),
@@ -29,13 +32,15 @@ type Stored = z.infer<typeof storedSchema>;
 type Job = z.infer<typeof jobSchema>;
 type Feed = { url: string; articles: Article[]; hasError?: boolean; isLoading?: boolean };
 
-export type DownloadAllResult = { added: number; existing: number; missing: number; failed: number };
+export type DownloadAllResult = { added: number; existing: number; missing: number; failed: number; pending?: number };
 export type RssState = {
   available: boolean;
   binding: z.infer<typeof bindingSchema> | null;
-  episodes?: Array<{ id: number; episode: number; watched: boolean; queued: boolean; matched: boolean }>;
+  episodes?: Array<{
+    id: number; episode: number; watched: boolean; queued: boolean; matched: boolean; pending?: boolean; recheckId?: string;
+  }>;
   items: Array<{
-    id: string; title: string; publishedAt: string; downloadable: boolean; episode: number | null; matches: boolean; queued: boolean; episodeQueued?: boolean; subtitleEligible?: boolean;
+    id: string; title: string; publishedAt: string; downloadable: boolean; episode: number | null; matches: boolean; queued: boolean; episodeQueued?: boolean; pending?: boolean; subtitleEligible?: boolean;
   }>;
 };
 export const unavailableRss: RssState = { available: false, binding: null, items: [] };
@@ -97,7 +102,8 @@ type QbApi = {
   items(): Promise<Feed[]>;
   assertReady(url: string): Promise<void>;
   addFeed(url: string, subjectId: number): Promise<void>;
-  addTorrent(url: string, target?: Target): Promise<void>;
+  addTorrent(url: string, target?: Target): Promise<void | 'pending'>;
+  verifyEmpty?(url: string, target: Target): Promise<void>;
   hasMkv?(url: string): Promise<boolean>;
   metadata?(url: string, articles: Article[]): Promise<Article[]>;
 };
@@ -122,16 +128,16 @@ async function hasContents(folder: string) {
   return (await readdir(folder, { withFileTypes: true })).some((entry) => entry.name !== '.DS_Store' || !entry.isFile());
 }
 
-async function checkDirectory(root: string, target: Target) {
+async function checkDirectory(root: string, target: Target, create = true) {
   const parts = [target.subjectId, target.episodeId];
   if (!parts.every((id) => Number.isSafeInteger(id) && id > 0)) throw failure('缺少有效单集编号。', 400);
   let folder = root;
-  await mkdir(root, { recursive: true, mode: 0o700 });
+  if (create) await mkdir(root, { recursive: true, mode: 0o700 });
   const realRoot = await realpath(root);
   if ((await lstat(root)).isSymbolicLink()) throw failure('媒体目录不能是符号链接。', 409);
   for (const id of parts) {
     folder = join(folder, String(id));
-    await mkdir(folder, { recursive: true, mode: 0o700 });
+    if (create) await mkdir(folder, { recursive: true, mode: 0o700 });
     if (!(await lstat(folder)).isDirectory() || await realpath(folder) !== join(realRoot, relative(root, folder))) {
       throw failure('下载目录与配置不一致。', 409);
     }
@@ -200,16 +206,37 @@ export function createQbRssClient(config: QbConfig, send: typeof fetch = fetch):
     return row.save_path.replace(/\/$/, '') === save && row.content_path.startsWith(save + sep)
       && resolve(row.content_path) === row.content_path;
   }
-  async function taskRows(): Promise<TaskRow[]> {
+  async function taskRows(strict = false): Promise<TaskRow[]> {
     const rows = await (await call('torrents/info')).json();
     if (!Array.isArray(rows)) throw failure('无法确认下载任务。', 502);
     return rows.flatMap((row) => {
       const parsed = taskSchema.safeParse(row);
+      if (strict && !parsed.success) throw failure('无法确认下载任务。', 502);
       return parsed.success ? [parsed.data] : [];
     });
   }
+  async function checkTasks(destination: string, url: string) {
+    const hash = new URL(url).pathname.split('/').pop()!.split('.')[0];
+    if (!hashPattern.test(hash)) throw failure('缺少可验证的种子编号。', 400);
+    for (const row of await taskRows(true)) {
+      const here = resolve(row.save_path) === destination;
+      if (row.hash.toLowerCase() === hash.toLowerCase()) {
+        if (here && owned(row)) return true;
+        throw failure('该资源已在其他位置下载，未更改现有任务。', 409);
+      }
+      if (here) throw failure('该集已有下载任务，请先核对本地文件。', 409);
+    }
+    return false;
+  }
+
   return {
     managed: Boolean(root),
+    verifyEmpty: root ? async (url, target) => {
+      const folder = await checkDirectory(root, target, false).catch(() => {
+        throw failure('无法确认原下载目录为空，已保留记录。', 409);
+      });
+      if (await checkTasks(folder, url)) throw failure('已找到下载任务，请刷新条目。', 409);
+    } : undefined,
     occupiedEpisodes: root ? async (subjectId) => {
       const folder = join(root, String(subjectId));
       const occupied = new Set<number>();
@@ -278,18 +305,8 @@ export function createQbRssClient(config: QbConfig, send: typeof fetch = fetch):
       const form: Record<string, string> = { urls };
       if (root) {
         if (!target) throw failure('缺少单集下载目标。', 400);
-        const hash = new URL(urls).pathname.split('/').pop()!.split('.')[0];
-        if (!hashPattern.test(hash)) throw failure('缺少可验证的种子编号。', 400);
-        const rows = await taskRows();
         const destination = join(root, String(target.subjectId), String(target.episodeId));
-        for (const row of rows) {
-          const here = resolve(row.save_path) === destination;
-          if (row.hash.toLowerCase() === hash.toLowerCase()) {
-            if (here && owned(row)) return;
-            throw failure('该资源已在其他位置下载，未更改现有任务。', 409);
-          }
-          if (here) throw failure('该集已有下载任务，请先核对本地文件。', 409);
-        }
+        if (await checkTasks(destination, urls)) return;
         form.savepath = await checkDirectory(root, target);
         Object.assign(form, { tags: plannerTag, autoTMM: 'false', useDownloadPath: 'false', stopped: 'false', contentLayout: 'Original' });
       }
@@ -297,8 +314,11 @@ export function createQbRssClient(config: QbConfig, send: typeof fetch = fetch):
       const result = (await response.text()).trim();
       if (result.startsWith('{')) {
         const outcome = JSON.parse(result) as { success_count?: number; pending_count?: number; failure_count?: number };
-        if (outcome.success_count || outcome.pending_count) return;
-      } else if (!result || /^Ok[.!]?$/i.test(result)) return;
+        if (outcome.success_count === 1) return;
+        if (outcome.pending_count === 1 && !outcome.failure_count) return 'pending';
+      } else if (!result || /^Ok[.!]?$/i.test(result)) {
+        return response.status === 202 ? 'pending' : undefined;
+      }
       throw failure('qBittorrent 未接受这个种子。', 502);
     }
   };
@@ -381,16 +401,31 @@ export function createRssDownloads(
     });
   }
 
+  function isPending(job: Job | undefined, occupied: boolean | undefined) {
+    if (!job?.sent || occupied || job.pendingSince === null) return false;
+    return job.pendingSince !== undefined || (occupied === false && !!qb.verifyEmpty);
+  }
+
+  function canRecheck(job: Job) {
+    return !!qb.verifyEmpty && !!job.episodeId && job.sent && job.pendingSince !== null &&
+      (job.pendingSince === undefined || clock() - job.pendingSince >= confirmationDelay);
+  }
+
   async function state(subjectId: number, value: Stored, articles: Article[], known: Map<number, EpisodeRow | null>): Promise<RssState> {
     const rows = manualOptions(value, known, articles, clock());
     // The task list is advisory while displaying the picker. Recheck it before
     // submitting so a stale view or failed inventory cannot cause a duplicate.
-    const occupied = rows.some(({ job }) => !job?.sent)
+    const occupied = rows.some(({ job }) => !job?.sent || job.pendingSince !== null)
       ? await qb.occupiedEpisodes?.(subjectId).catch(() => undefined) : undefined;
     const episodes = rows.flatMap(({ row, job, options, aired }) => {
-      const queued = !!job?.sent || !!occupied?.has(row.id);
-      return aired || queued ? [{ id: row.id, episode: episodeProgress(row), watched: row.collectionType === 2,
-        queued, matched: options.length > 0 }] : [];
+      const present = occupied?.has(row.id);
+      if (!aired && !job?.sent && !present) return [];
+      const pending = isPending(job, present);
+      return [{
+        id: row.id, episode: episodeProgress(row), watched: row.collectionType === 2,
+        queued: !pending && (!!job?.sent || !!present), matched: options.length > 0,
+        ...(pending && { pending: true, recheckId: job && occupied && canRecheck(job) ? job.id : undefined })
+      }];
     }).sort((a, b) => a.episode - b.episode);
     return {
       available: true,
@@ -402,19 +437,25 @@ export function createRssDownloads(
         const subtitleEligible = hasChineseSubtitles(title);
         const downloadable = subtitleEligible && !!torrentUrl(torrentURL) && row !== null;
         const job = value.jobs.find(job => job.sent && (job.id === id || (row && sameEpisode(job, row))));
+        const present = row ? occupied?.has(row.id) : undefined;
+        const pending = isPending(job, present);
         return {
           id, title, publishedAt: publishedAt ?? date, downloadable, episode, subtitleEligible,
           matches: downloadable && matchesTitle(title, value),
-          queued: job?.id === id, episodeQueued: job ? job.id !== id : !!row && !!occupied?.has(row.id)
+          queued: !pending && job?.id === id, episodeQueued: !pending && (job ? job.id !== id : !!present),
+          ...(pending && { pending: true })
         };
       })
     };
   }
   async function send(bindings: Record<string, Stored>, job: Job, row: EpisodeRow) {
-    if (qb.managed) await qb.addTorrent(job.url, { subjectId: row.subjectId, episodeId: row.id });
-    else await qb.addTorrent(job.url);
+    const receipt = qb.managed
+      ? await qb.addTorrent(job.url, { subjectId: row.subjectId, episodeId: row.id })
+      : await qb.addTorrent(job.url);
     job.sent = true;
+    job.pendingSince = receipt === 'pending' ? clock() : null;
     await write(bindings);
+    return receipt;
   }
   async function submitManual(bindings: Record<string, Stored>, articleId: string, row: EpisodeRow, url: string) {
     const binding = bindings[row.subjectId];
@@ -422,7 +463,7 @@ export function createRssDownloads(
     if (job && (job.url !== url || !sameEpisode(job, row) || (job.episodeId && job.episodeId !== row.id))) {
       throw failure('条目已变化，请刷新后重试。', 409);
     }
-    if (job?.sent) return;
+    if (job?.sent) return job.pendingSince != null ? 'pending' : undefined;
     if (binding.jobs.some(other => other.id !== articleId && sameEpisode(other, row))) {
       throw failure('本集已有下载任务，不会重复下载其他版本。', 409);
     }
@@ -433,7 +474,7 @@ export function createRssDownloads(
       job.auto = false;
     }
     await write(bindings);
-    await send(bindings, job, row);
+    return send(bindings, job, row);
   }
 
   function downloadByRule(subjectId: number, expectedUrl: string, target: number | 'all'): Promise<DownloadAllResult> {
@@ -458,8 +499,13 @@ export function createRssDownloads(
 
       // Explicit one-shot requests bypass progress and wait times, without
       // changing the subscription, its baseline, or enabling auto-retries.
-      const result = { added: 0, existing: 0, missing: 0, failed: 0 };
+      const result: DownloadAllResult = { added: 0, existing: 0, missing: 0, failed: 0 };
+      const pending = () => { result.pending = (result.pending ?? 0) + 1; };
       for (const { row, job, options, aired } of selected) {
+        if (isPending(job, occupied?.has(row.id))) {
+          pending();
+          continue;
+        }
         if (job?.sent || occupied?.has(row.id)) {
           result.existing++;
           continue;
@@ -471,14 +517,27 @@ export function createRssDownloads(
           continue;
         }
         try {
-          await submitManual(bindings, article.id, row, torrentUrl(article.torrentURL)!);
-          result.added++;
+          const receipt = await submitManual(bindings, article.id, row, torrentUrl(article.torrentURL)!);
+          if (receipt === 'pending') pending();
+          else result.added++;
         } catch {
           result.failed++;
         }
       }
       return result;
     });
+  }
+
+  function releaseEpisode(binding: Stored, episodeId: number, sort?: number | null) {
+    if (!binding.removedEpisodeIds.includes(episodeId)) binding.removedEpisodeIds.push(episodeId);
+    const baseline = new Set(binding.baselineEpisodes);
+    if (sort != null) baseline.add(sort);
+    binding.jobs = binding.jobs.filter((job) => {
+      const remove = job.episodeId ? job.episodeId === episodeId : sort != null && job.episode === sort;
+      if (remove && job.episode !== null) baseline.add(job.episode);
+      return !remove;
+    });
+    binding.baselineEpisodes = [...baseline];
   }
 
   return {
@@ -545,7 +604,7 @@ export function createRssDownloads(
         if (!binding.jobs.some(job => job.id === articleId && job.sent) && (await qb.occupiedEpisodes?.(subjectId))?.has(row.id)) {
           throw failure('本集已有文件或下载任务，请刷新条目。', 409);
         }
-        await submitManual(bindings, articleId, row, url);
+        return submitManual(bindings, articleId, row, url);
       });
     },
     downloadAll(subjectId: number, expectedUrl: string) {
@@ -557,6 +616,20 @@ export function createRssDownloads(
       }
       return downloadByRule(subjectId, expectedUrl, episodeId);
     },
+    recheck(subjectId: number, expectedUrl: string, episodeId: unknown, articleId: unknown) {
+      return serialize(async () => {
+        const bindings = await read();
+        const binding = bindings[subjectId];
+        const job = binding?.jobs.find(item => item.episodeId === episodeId && item.id === articleId);
+        if (!job?.episodeId || binding.url !== expectedUrl || !qb.verifyEmpty || !canRecheck(job)) {
+          throw failure('待确认记录已变化或仍在等待，请稍后刷新条目。', 409);
+        }
+        // This action never adds a torrent. Like a deliberate removal, it also blocks automatic backfill.
+        await qb.verifyEmpty(job.url, { subjectId, episodeId: job.episodeId });
+        releaseEpisode(binding, job.episodeId, job.episode);
+        await write(bindings);
+      });
+    },
     forgetEpisode(subjectId: number, episodeId: number) {
       return serialize(async () => {
         const bindings = await read();
@@ -564,15 +637,7 @@ export function createRssDownloads(
         if (!binding) return;
         const row = (await repository.listSubjectProgressEpisodes(subjectId))
           .find((item) => item.id === episodeId && item.subjectId === subjectId);
-        if (!binding.removedEpisodeIds.includes(episodeId)) binding.removedEpisodeIds.push(episodeId);
-        const baseline = new Set(binding.baselineEpisodes);
-        if (row) baseline.add(row.sort);
-        binding.jobs = binding.jobs.filter((job) => {
-          const remove = job.episodeId ? job.episodeId === episodeId : row && job.episode === row.sort;
-          if (remove && job.episode !== null) baseline.add(job.episode);
-          return !remove;
-        });
-        binding.baselineEpisodes = [...baseline];
+        releaseEpisode(binding, episodeId, row?.sort);
         await write(bindings);
       });
     },

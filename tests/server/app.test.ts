@@ -1066,6 +1066,21 @@ describe('Mikan RSS downloads', () => {
     await app.close();
   });
 
+  it('restricts rechecking a reservation to an authenticated manager on the same origin', async () => {
+    const { rss } = setup();
+    const recheck = vi.spyOn(rss, 'recheck').mockResolvedValue(undefined);
+    const app = testApp({}, { rss: { downloads: rss } });
+    const request = { method: 'POST' as const, url: '/api/subjects/42/rss/recheck', payload: { url: feedUrl, episodeId: 2, articleId: 'old' } };
+    const headers = { cookie: 'bwp_token=test-token' };
+    expect((await app.inject(request)).statusCode).toBe(403);
+    expect((await app.inject({ ...request, headers, remoteAddress: '192.0.2.1' })).statusCode).toBe(403);
+    expect((await app.inject({ ...request, headers: { ...headers, origin: 'https://example.invalid' } })).statusCode).toBe(403);
+    expect(recheck).not.toHaveBeenCalled();
+    expect((await app.inject({ ...request, headers })).statusCode).toBe(204);
+    expect(recheck).toHaveBeenCalledExactlyOnceWith(42, feedUrl, 2, 'old');
+    await app.close();
+  });
+
   it('requires an authorized client and a saved feed URL for an explicit series download', async () => {
     const { rss, qb } = setup();
     await rss.save(42, { ...preference, enabled: false });

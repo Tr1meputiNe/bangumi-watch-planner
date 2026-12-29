@@ -114,6 +114,31 @@ describe('SubjectRssPanel', () => {
     expect(screen.getByRole('checkbox', { name: '自动下载新单集' })).not.toBeChecked();
   });
 
+  it('shows a pending receipt and only lets the user recheck it after the grace period', async () => {
+    const ep = { id: 921, episode: 1, queued: false, watched: false, matched: true };
+    const waiting = { ...rss, episodes: [{ ...ep, pending: true }], items: [{ ...item, pending: true }] };
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(rss))
+      .mockResolvedValueOnce(Response.json({ pending: true }, { status: 202 }))
+      .mockResolvedValueOnce(Response.json(waiting))
+      .mockResolvedValueOnce(Response.json({ ...waiting, episodes: [{ ...ep, pending: true, recheckId: '1' }] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json({ ...rss, episodes: [ep] }));
+    vi.stubGlobal('fetch', fetcher);
+    render(<SubjectRssPanel subjectId={42} disabled={false} />);
+    fireEvent.change(await screen.findByLabelText('手动选择版本'), { target: { value: '1' } });
+    fireEvent.click(screen.getByRole('button', { name: '下载所选版本' }));
+    expect(await screen.findByRole('option', { name: /待确认/ })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /重新核对/ })).not.toBeInTheDocument();
+    fireEvent.click(refresh());
+    fireEvent.click(await screen.findByRole('button', { name: '重新核对第 1 集' }));
+    expect(await screen.findByText(/未找到任务或文件/)).toBeInTheDocument();
+    expect(await screen.findByRole('option', { name: /符合规则/ })).toBeEnabled();
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => url)).toEqual([
+      '/api/subjects/42/rss/download', '/api/subjects/42/rss/recheck'
+    ]);
+    expect(fetcher.mock.calls[4][1]?.body).toBe(JSON.stringify({ url: binding.url, episodeId: 921, articleId: '1' }));
+  });
+
   it('scopes the version list to the selected episode, and resets it on change', async () => {
     const episodes = [1, 2].map(episode => ({ id: 100 + episode, episode, watched: false, queued: false, matched: true }));
     const items = [item, { ...item, id: 'alt', episode: 2, title: '第二集 1080p' }];

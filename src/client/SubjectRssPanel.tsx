@@ -7,6 +7,7 @@ import {
   downloadSubjectRssEpisode,
   getSubjectMikan,
   getSubjectRss,
+  recheckSubjectDownload,
   saveSubjectRss,
   type RssBinding,
   type SubjectRss
@@ -47,9 +48,10 @@ function RssEditor({ subjectId, disabled, id }: Props) {
   const unsaved = !!edits && (Object.keys(edits) as (keyof RssBinding)[]).some(key => edits[key] !== status?.binding?.[key]);
   const sameFeed = status?.binding && status.binding.url === draft.url.trim();
   const episodes = sameFeed ? status.episodes ?? [] : [];
-  const episode = episodes.find(item => item.id === episodeId && !item.queued);
+  const awaiting = episodes.filter(item => item.pending);
+  const episode = episodes.find(item => item.id === episodeId && !item.queued && !item.pending);
   const items = sameFeed ? status.items.filter(item => !single || item.episode === episode?.episode) : [];
-  const selected = items.find((item) => item.id === articleId && item.downloadable && !item.queued && !item.episodeQueued);
+  const selected = items.find((item) => item.id === articleId && item.downloadable && !item.queued && !item.episodeQueued && !item.pending);
   const candidate = candidates.find((item) => item.id === selectedId);
   const approved = candidate && (candidate.verified || candidate.id === confirmedId);
   const useCandidate = !status?.binding && !manual && candidates.length > 0;
@@ -155,33 +157,55 @@ function RssEditor({ subjectId, disabled, id }: Props) {
     setSaved(false);
   }
 
+  async function refreshDownloads() {
+    setPending('refresh');
+    setArticleId('');
+    setEpisodeId(null);
+    const updated = await getSubjectRss(subjectId).catch(() => null);
+    if (updated?.available) setStatus(updated);
+    else setError('未能更新下载状态，请刷新条目。');
+  }
+
+  async function recheck(target: Episode) {
+    if (busy || unsaved || !status?.binding || !target.recheckId) return;
+    setPending('refresh');
+    setSaved(false);
+    setError('');
+    setMessage('');
+    try {
+      await recheckSubjectDownload(subjectId, status.binding.url, target.id, target.recheckId);
+      setMessage(`第 ${target.episode} 集未找到任务或文件，已解除占用。需要下载时请重新选择。`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      await refreshDownloads();
+      setPending(null);
+    }
+  }
+
   async function downloadByRule(target: 'all' | Episode) {
     if (busy || !status?.binding || unsaved) return;
-    if (target !== 'all' && (target.queued || !target.matched)) return;
+    if (target !== 'all' && (target.queued || target.pending || !target.matched)) return;
     setPending(target === 'all' ? 'all' : 'episode');
     setError('');
     setMessage('');
     setSaved(false);
     try {
-      const { added, existing, missing, failed } = target === 'all'
+      const { added, existing, missing, failed, pending: unconfirmed } = target === 'all'
         ? await downloadAllSubjectRss(subjectId, status.binding.url)
         : await downloadSubjectRssEpisode(subjectId, status.binding.url, target.id);
       if (target === 'all') {
         const counts = [
           added && `已加入 ${added} 集`, existing && `已有 ${existing} 集`,
-          missing && `未找到匹配资源 ${missing} 集`, failed && `提交失败 ${failed} 集`
+          unconfirmed && `待确认 ${unconfirmed} 集`, missing && `未找到匹配资源 ${missing} 集`, failed && `提交失败 ${failed} 集`
         ].filter(Boolean);
         setMessage(counts.length ? counts.join('，') + '。' : '暂时没有可下载的正片。');
       } else {
-        const result = added ? '已加入下载队列' : existing ? '已有文件或下载任务' : failed ? '提交失败，请重试' : '暂无匹配的资源';
+        const result = unconfirmed ? '已提交' : added ? '已加入下载队列'
+          : existing ? '已有文件或下载任务' : failed ? '提交失败，请重试' : '暂无匹配的资源';
         setMessage(`第 ${target.episode} 集${result}。`);
       }
-      setPending('refresh');
-      setArticleId('');
-      setEpisodeId(null);
-      const updated = await getSubjectRss(subjectId).catch(() => null);
-      if (updated?.available) setStatus(updated);
-      else setError('未能更新下载状态，请刷新条目。');
+      await refreshDownloads();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -196,7 +220,12 @@ function RssEditor({ subjectId, disabled, id }: Props) {
     setMessage('');
     setSaved(false);
     try {
-      await downloadSubjectRssArticle(subjectId, selected.id);
+      const receipt = await downloadSubjectRssArticle(subjectId, selected.id);
+      if (receipt?.pending) {
+        setMessage('已提交给 qBittorrent。');
+        await refreshDownloads();
+        return;
+      }
       setStatus((current) => current && {
         ...current,
         episodes: current.episodes?.map(ep => ep.episode === selected.episode ? { ...ep, queued: true } : ep),
@@ -248,20 +277,30 @@ function RssEditor({ subjectId, disabled, id }: Props) {
                   : single ? '先选集号，再确认下载。已看也可补齐。'
                     : '包含已看和已移除的正片，跳过已有文件和下载任务。'}</p>
                 {!saved && message && <p role="status">{message}</p>}
-                {single && sameFeed && (status.items.length === 0 && !episodes.some(ep => ep.queued || ep.matched)
+                {awaiting.length > 0 && <div className="subject-rss-actions">
+                  <p className="subject-rss-help">
+                    第 {awaiting.map(ep => ep.episode).join('、')} 集待确认。
+                    {awaiting.some(ep => ep.recheckId)
+                      ? '核对只检查任务和文件，不会发起下载。'
+                      : '请到 qBittorrent 查看。使用受管目录时，5 分钟后可刷新条目核对。'}
+                  </p>
+                  {awaiting.map(ep => ep.recheckId && <button type="button" key={ep.id} className="secondary"
+                    disabled={busy || unsaved} onClick={() => void recheck(ep)}>重新核对第 {ep.episode} 集</button>)}
+                </div>}
+                {single && sameFeed && (status.items.length === 0 && !episodes.some(ep => ep.queued || ep.pending || ep.matched)
                   ? <p className="subject-rss-help">暂未收到 RSS 条目，请稍后点「刷新条目」。</p>
                   : episodes.length ? <>
                   <div className="rss-episodes" role="group" aria-label="选择下载集数">
                     {episodes.map(ep => {
-                      const label = '第 ' + ep.episode + ' 集' + (ep.queued ? ' · 已有文件或任务'
+                      const label = '第 ' + ep.episode + ' 集' + (ep.pending ? ' · 待确认' : ep.queued ? ' · 已有文件或任务'
                         : !ep.matched ? ' · 暂无匹配版本' : ep.watched ? ' · 已看' : '');
                       return <button key={ep.id} type="button" className="ghost" aria-label={label} title={label}
-                        aria-pressed={episode?.id === ep.id} disabled={busy || ep.queued || !ep.matched}
+                        aria-pressed={episode?.id === ep.id} disabled={busy || ep.queued || ep.pending || !ep.matched}
                         onClick={() => chooseEpisode(ep.id)}>{ep.episode}</button>;
                     })}
                   </div>
                   {episodes.some(ep => ep.queued || !ep.matched) && <p className="subject-rss-help">
-                    {episodes.every(ep => ep.queued) ? '所有集数都已有文件或下载任务。' : '灰色集号已存在或暂无匹配资源。'}
+                    {episodes.every(ep => ep.queued) ? '所有集数都已有文件或下载任务。' : '灰色集号已有文件、任务，或暂不可下载。'}
                   </p>}
                 </> : <p className="subject-rss-help">暂无已播正片，请稍后刷新条目。</p>)}
                 {(single ? !!episode : !!items.length) ? <div className="subject-rss-actions">
@@ -269,8 +308,8 @@ function RssEditor({ subjectId, disabled, id }: Props) {
                     <select value={articleId} disabled={busy} onChange={(event) => setArticleId(event.target.value)}>
                       <option value="">{episode ? '按订阅规则选择' : '选择 RSS 条目'}</option>
                       {items.map((item) => (
-                        <option key={item.id} value={item.id} disabled={!item.downloadable || item.queued || item.episodeQueued}>
-                          {item.queued ? '已入队 · ' : item.episodeQueued ? '同集已有任务 · ' : item.subtitleEligible === false ? '未确认中文字幕 · ' : item.matches ? '符合规则 · ' : !item.downloadable ? '不可下载 · ' : ''}
+                        <option key={item.id} value={item.id} disabled={!item.downloadable || item.queued || item.episodeQueued || item.pending}>
+                          {item.pending ? '待确认 · ' : item.queued ? '已入队 · ' : item.episodeQueued ? '同集已有任务 · ' : item.subtitleEligible === false ? '未确认中文字幕 · ' : item.matches ? '符合规则 · ' : !item.downloadable ? '不可下载 · ' : ''}
                           {item.title}
                         </option>
                       ))}
